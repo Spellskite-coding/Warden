@@ -5,4 +5,5 @@ mod scan;
 
 pub use config::YaraConfig;
 pub use fanotify_monitor::run;
-pub use scan::{scan_paths, ScanMatch};
+pub use rules::compile as compile_rules;
+pub use scan::{scan_paths, scan_paths_with, ScanMatch};

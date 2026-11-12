@@ -27,6 +27,9 @@ pub struct Config {
 
     #[serde(default)]
     pub yara: warden_yara::YaraConfig,
+
+    #[serde(default)]
+    pub infostealer: warden_infostealer::InfostealerConfig,
 }
 
 fn default_mode() -> Mode {

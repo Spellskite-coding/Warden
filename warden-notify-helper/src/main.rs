@@ -37,9 +37,151 @@ struct NotifyRequest {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(tag = "type", rename = "action")]
 struct ActionInvoked {
     incident_id: String,
     action: String,
+}
+
+/// One line written to the parent daemon. All writers go through a single
+/// channel drained by `run_writer`, so concurrent tasks never interleave
+/// partial lines on stdout.
+type Out = tokio::sync::mpsc::Sender<String>;
+
+async fn emit<T: Serialize>(out: &Out, value: &T) {
+    if let Ok(mut line) = serde_json::to_string(value) {
+        line.push('\n');
+        let _ = out.send(line).await;
+    }
+}
+
+async fn run_writer(mut rx: tokio::sync::mpsc::Receiver<String>) {
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = rx.recv().await {
+        if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+            break; // parent gone
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "alive")]
+struct Alive {}
+
+/// Keep-alive for the daemon's supervisor (`Notifier::start`): a helper
+/// that stops talking is assumed killed or stopped and gets replaced.
+async fn run_alive(out: Out) {
+    loop {
+        emit(&out, &Alive {}).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(tag = "type", rename = "secret_access")]
+struct SecretAccessLine {
+    pid: i32,
+    kind: &'static str,
+    app: Option<String>,
+    method: String,
+}
+
+/// Chromium-family browser named by a libsecret `application` attribute or
+/// a KWallet "<Name> Safe Storage" key.
+fn browser_from_name(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    [("brave", "brave"), ("edge", "edge"), ("vivaldi", "vivaldi"), ("opera", "opera"), ("chromium", "chromium"), ("chrome", "chrome")]
+        .iter()
+        .find(|(needle, _)| n.contains(needle))
+        .map(|(_, id)| *id)
+}
+
+/// Turns one observed keyring method call into a report, or `None` when it
+/// isn't a secret read. Pure function over (interface, member, body) so it
+/// is unit-testable without a bus.
+fn classify_keyring_call(interface: &str, member: &str, body: &zbus::message::Body) -> Option<(&'static str, Option<String>)> {
+    match (interface, member) {
+        // libsecret's lookup for a Chromium-family browser: SearchItems with
+        // the browser's os_crypt schema / application attribute. Searching
+        // is how the master key is found; the matching GetSecrets follows.
+        ("org.freedesktop.Secret.Service" | "org.freedesktop.Secret.Collection", "SearchItems") => {
+            let attrs: HashMap<String, String> = body.deserialize().ok()?;
+            let is_browser_key = attrs.get("xdg:schema").is_some_and(|s| s.starts_with("chrome_libsecret_os_crypt"))
+                || attrs.get("application").and_then(|a| browser_from_name(a)).is_some();
+            if is_browser_key {
+                let app = attrs.get("application").and_then(|a| browser_from_name(a)).unwrap_or("chrome");
+                Some(("browser_key", Some(app.to_string())))
+            } else {
+                None
+            }
+        }
+        ("org.freedesktop.Secret.Service", "GetSecrets") | ("org.freedesktop.Secret.Item", "GetSecret") => Some(("generic", None)),
+        // KWallet (KDE): Chromium stores its key as "<Browser> Safe Storage"
+        // in the "<Browser> Keys" folder.
+        ("org.kde.KWallet", "readPassword" | "readEntry" | "readPasswordList" | "readEntryList" | "readMap" | "readMapList") => {
+            let key = body.deserialize::<(i32, String, String, String)>().ok().map(|(_, _folder, key, _app)| key);
+            match key.as_deref() {
+                Some(k) if k.ends_with("Safe Storage") => Some(("browser_key", browser_from_name(k).map(str::to_string))),
+                _ => Some(("generic", None)),
+            }
+        }
+        _ => None,
+    }
+}
+
+const KEYRING_MATCH_RULES: &[&str] = &[
+    "type='method_call',interface='org.freedesktop.Secret.Service'",
+    "type='method_call',interface='org.freedesktop.Secret.Collection'",
+    "type='method_call',interface='org.freedesktop.Secret.Item'",
+    "type='method_call',interface='org.kde.KWallet'",
+];
+
+/// Passive monitor of keyring reads on the user's own session bus
+/// (`BecomeMonitor` - allowed for the bus owner; a monitor connection can
+/// only listen, never send). Root can't do this itself: dbus-daemon drops
+/// foreign-uid connections (see warden_common::notify). Reports go to the
+/// root daemon, which re-checks the reported PID from /proc before acting.
+async fn run_keyring_monitor(out: Out) {
+    loop {
+        if let Err(e) = keyring_monitor_once(&out).await {
+            debug!(error = %e, "keyring monitor disconnected, retrying");
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+async fn keyring_monitor_once(out: &Out) -> Result<()> {
+    use futures_util::TryStreamExt;
+    let query = connect().await?;
+    let monitor = connect().await?;
+    monitor
+        .call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus.Monitoring"), "BecomeMonitor", &(KEYRING_MATCH_RULES, 0u32))
+        .await
+        .context("BecomeMonitor")?;
+    info!("watching keyring (Secret Service / KWallet) reads on the session bus");
+
+    let mut stream = zbus::MessageStream::from(monitor);
+    while let Some(msg) = stream.try_next().await? {
+        let header = msg.header();
+        if header.message_type() != zbus::message::Type::MethodCall {
+            continue;
+        }
+        let (Some(interface), Some(member), Some(sender)) = (header.interface(), header.member(), header.sender()) else { continue };
+        let Some((kind, app)) = classify_keyring_call(interface.as_str(), member.as_str(), &msg.body()) else { continue };
+        let pid = match query
+            .call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "GetConnectionUnixProcessID", &(sender.as_str(),))
+            .await
+            .and_then(|reply| reply.body().deserialize::<u32>())
+        {
+            Ok(pid) => pid as i32,
+            Err(e) => {
+                debug!(error = %e, sender = sender.as_str(), "keyring caller already gone, cannot attribute");
+                continue;
+            }
+        };
+        emit(out, &SecretAccessLine { pid, kind, app, method: member.as_str().to_string() }).await;
+    }
+    Ok(())
 }
 
 fn init_tracing() {
@@ -139,9 +281,9 @@ async fn run_sender(correlations: Arc<Mutex<HashMap<u32, (String, Instant)>>>) -
 /// a fixed backoff on any failure - mirrors the retry loop this
 /// replaced in `warden_common::notify`, just now running at the right
 /// uid to actually succeed.
-async fn run_listener(correlations: Arc<Mutex<HashMap<u32, (String, Instant)>>>) {
+async fn run_listener(correlations: Arc<Mutex<HashMap<u32, (String, Instant)>>>, out: Out) {
     loop {
-        if let Err(e) = run_listener_once(&correlations).await {
+        if let Err(e) = run_listener_once(&correlations, &out).await {
             debug!(error = %e, "notification action listener disconnected, retrying");
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -160,7 +302,7 @@ async fn close_notification(connection: &Connection, id: u32) {
         .await;
 }
 
-async fn run_listener_once(correlations: &Arc<Mutex<HashMap<u32, (String, Instant)>>>) -> Result<()> {
+async fn run_listener_once(correlations: &Arc<Mutex<HashMap<u32, (String, Instant)>>>, out: &Out) -> Result<()> {
     let connection = connect().await?;
     let proxy = Proxy::new(
         &connection,
@@ -174,7 +316,6 @@ async fn run_listener_once(correlations: &Arc<Mutex<HashMap<u32, (String, Instan
     let mut stream = proxy.receive_signal("ActionInvoked").await.context("subscribing to ActionInvoked")?;
     info!("listening for desktop notification clicks");
 
-    let mut stdout = tokio::io::stdout();
     while let Some(msg) = stream.next().await {
         let Ok((notif_id, action)) = msg.body().deserialize::<(u32, String)>() else { continue };
 
@@ -196,12 +337,7 @@ async fn run_listener_once(correlations: &Arc<Mutex<HashMap<u32, (String, Instan
 
         launch_gui(&incident_id);
 
-        let out = ActionInvoked { incident_id, action };
-        if let Ok(mut line) = serde_json::to_string(&out) {
-            line.push('\n');
-            let _ = stdout.write_all(line.as_bytes()).await;
-            let _ = stdout.flush().await;
-        }
+        emit(out, &ActionInvoked { incident_id, action }).await;
     }
     Ok(())
 }
@@ -300,7 +436,63 @@ fn launch_gui(incident_id: &str) {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
+    let (out, out_rx) = tokio::sync::mpsc::channel::<String>(256);
+    tokio::spawn(run_writer(out_rx));
+    tokio::spawn(run_alive(out.clone()));
+    tokio::spawn(run_keyring_monitor(out.clone()));
     let correlations: Arc<Mutex<HashMap<u32, (String, Instant)>>> = Arc::new(Mutex::new(HashMap::new()));
-    tokio::spawn(run_listener(correlations.clone()));
+    tokio::spawn(run_listener(correlations.clone(), out));
     run_sender(correlations).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_of<T: serde::Serialize + zbus::zvariant::DynamicType>(member: &str, interface: &str, value: &T) -> zbus::message::Body {
+        let msg = zbus::Message::method("/org/freedesktop/secrets", member)
+            .unwrap()
+            .interface(interface)
+            .unwrap()
+            .build(value)
+            .unwrap();
+        msg.body()
+    }
+
+    #[test]
+    fn chrome_master_key_lookup_is_a_browser_key_read() {
+        let mut attrs = HashMap::new();
+        attrs.insert("application".to_string(), "chrome".to_string());
+        attrs.insert("xdg:schema".to_string(), "chrome_libsecret_os_crypt_password_v2".to_string());
+        let body = body_of("SearchItems", "org.freedesktop.Secret.Service", &attrs);
+        assert_eq!(classify_keyring_call("org.freedesktop.Secret.Service", "SearchItems", &body), Some(("browser_key", Some("chrome".to_string()))));
+    }
+
+    #[test]
+    fn brave_key_lookup_names_brave() {
+        let mut attrs = HashMap::new();
+        attrs.insert("application".to_string(), "brave".to_string());
+        let body = body_of("SearchItems", "org.freedesktop.Secret.Service", &attrs);
+        assert_eq!(classify_keyring_call("org.freedesktop.Secret.Service", "SearchItems", &body), Some(("browser_key", Some("brave".to_string()))));
+    }
+
+    #[test]
+    fn an_unrelated_search_is_not_reported() {
+        let mut attrs = HashMap::new();
+        attrs.insert("service".to_string(), "evolution-data-server".to_string());
+        let body = body_of("SearchItems", "org.freedesktop.Secret.Service", &attrs);
+        assert_eq!(classify_keyring_call("org.freedesktop.Secret.Service", "SearchItems", &body), None);
+    }
+
+    #[test]
+    fn kwallet_safe_storage_read_is_a_browser_key_read() {
+        let body = body_of("readPassword", "org.kde.KWallet", &(7i32, "Chromium Keys", "Chromium Safe Storage", "stealer"));
+        assert_eq!(classify_keyring_call("org.kde.KWallet", "readPassword", &body), Some(("browser_key", Some("chromium".to_string()))));
+    }
+
+    #[test]
+    fn secret_reads_are_generic() {
+        let body = body_of("GetSecret", "org.freedesktop.Secret.Item", &(zbus::zvariant::ObjectPath::try_from("/org/freedesktop/secrets/session/1").unwrap(),));
+        assert_eq!(classify_keyring_call("org.freedesktop.Secret.Item", "GetSecret", &body), Some(("generic", None)));
+    }
 }

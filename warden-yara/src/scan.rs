@@ -1,6 +1,4 @@
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36,37 +34,36 @@ fn is_excluded(path: &Path) -> bool {
     EXCLUDED_PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
+/// Per-file time budget inside yara-x. A pathological custom rule (or
+/// hostile content crafted against a regex in one) must not be able to
+/// pin the scanning thread forever.
+pub const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct ScanMatch {
     pub path: PathBuf,
     pub matched_rules: Vec<String>,
 }
 
-/// Recursively scans `paths` with the same rule set (built-in + custom)
-/// the live monitor compiles - an on-demand audit, not a replacement for
-/// it. Deliberately report-only: `on_match` is only ever *told about* a
-/// match, never handed anything that touches the file - a full-tree scan
-/// covers far more ground than the live monitor's narrow watch dirs, so
-/// its false-positive tolerance has to be much higher; auto-quarantining
-/// everything it finds would be too aggressive. What to do with a match
-/// (record it, ignore an exempted path, ...) is entirely the caller's
-/// call.
-///
-/// Symlinks are never followed (avoids both scan loops and silently
-/// escaping the directories the caller actually asked to scan), the
-/// walk stops at `MAX_FILES_SCANNED` rather than running unbounded if a
-/// caller points it at something enormous, and any single file above
-/// `MAX_FILE_SIZE_BYTES` is skipped rather than scanned.
-///
-/// The symlink check inside `walk` only ever sees entries *discovered
-/// while reading a directory* - it has no way to catch a `root` in
-/// `paths` that is itself a symlink, so that case is checked here
-/// explicitly. Without it, a scan root pointing through a symlink into
-/// `/proc` or elsewhere could silently escape both the caller's intent
-/// and the `is_excluded` prefix check (which only ever sees the
-/// symlink's own literal path, never where it resolves to).
-pub fn scan_paths(paths: &[PathBuf], custom_rules_dir: Option<&Path>, files_scanned: &AtomicUsize, mut on_match: impl FnMut(ScanMatch)) -> Result<()> {
+/// Compiles the rules, then scans - see `scan_paths_with`.
+pub fn scan_paths(paths: &[PathBuf], custom_rules_dir: Option<&Path>, files_scanned: &AtomicUsize, on_match: impl FnMut(ScanMatch)) -> Result<()> {
     let compiled = rules::compile(custom_rules_dir).context("compiling YARA rules for scan")?;
-    let mut scanner = yara_x::Scanner::new(&compiled);
+    scan_paths_with(&compiled, paths, files_scanned, on_match)
+}
+
+/// Walks every root in `paths` and scans each regular file found, calling
+/// `on_match` for each file matching at least one rule.
+///
+/// The walk is iterative (an explicit stack), never recursive: a review
+/// found the old recursive walk could be driven into a stack overflow by
+/// a directory tree nested deeply enough (cheap to create in `/tmp`), and
+/// a stack overflow is an abort, not a catchable panic - it took the
+/// whole daemon down. It also stays on each root's own filesystem (no
+/// descent into other mounts, e.g. a hung NFS/FUSE mount under `$HOME`),
+/// never follows symlinks (root or inside), and skips files over
+/// `MAX_FILE_SIZE_BYTES`.
+pub fn scan_paths_with(compiled: &yara_x::Rules, paths: &[PathBuf], files_scanned: &AtomicUsize, mut on_match: impl FnMut(ScanMatch)) -> Result<()> {
+    let mut scanner = yara_x::Scanner::new(compiled);
+    scanner.set_timeout(SCAN_TIMEOUT);
 
     for root in paths {
         if is_excluded(root) {
@@ -76,7 +73,7 @@ pub fn scan_paths(paths: &[PathBuf], custom_rules_dir: Option<&Path>, files_scan
         if meta.file_type().is_symlink() {
             continue;
         }
-        walk(root, &mut scanner, files_scanned, &mut on_match);
+        walk(root, meta.dev(), &mut scanner, files_scanned, &mut on_match);
         if files_scanned.load(Ordering::Relaxed) >= MAX_FILES_SCANNED {
             break;
         }
@@ -84,86 +81,59 @@ pub fn scan_paths(paths: &[PathBuf], custom_rules_dir: Option<&Path>, files_scan
     Ok(())
 }
 
-fn walk(dir: &Path, scanner: &mut yara_x::Scanner, files_scanned: &AtomicUsize, on_match: &mut impl FnMut(ScanMatch)) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn walk(root: &Path, root_dev: u64, scanner: &mut yara_x::Scanner, files_scanned: &AtomicUsize, on_match: &mut impl FnMut(ScanMatch)) {
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if files_scanned.load(Ordering::Relaxed) >= MAX_FILES_SCANNED {
+                return;
+            }
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                if is_excluded(&path) {
+                    continue;
+                }
+                match entry.metadata() {
+                    Ok(m) if m.dev() == root_dev => stack.push(path),
+                    _ => {} // another filesystem, or gone
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
 
-    for entry in entries.flatten() {
-        if files_scanned.load(Ordering::Relaxed) >= MAX_FILES_SCANNED {
+            files_scanned.fetch_add(1, Ordering::Relaxed);
+            scan_one(&path, scanner, on_match);
+        }
+    }
+}
+
+fn scan_one(path: &Path, scanner: &mut yara_x::Scanner, on_match: &mut impl FnMut(ScanMatch)) {
+    let content = match warden_common::safe_fs::read_regular_capped(path, MAX_FILE_SIZE_BYTES) {
+        Ok(c) => c,
+        Err(e) => {
+            debug!(path = %path.display(), error = %e, "skipping file (unreadable, not a regular file, symlink, or over the size cap)");
             return;
         }
-
-        let Ok(file_type) = entry.file_type() else { continue };
-        // Fast-path skip only - not the authoritative guard against a
-        // symlink. `entry.file_type()` is an `lstat` taken while reading
-        // the directory; the actual open below happens afterward, so
-        // relying on this check alone would leave the same TOCTOU window
-        // O_NOFOLLOW closes there.
-        if file_type.is_symlink() {
-            continue;
-        }
-
-        let path = entry.path();
-        if file_type.is_dir() {
-            if is_excluded(&path) {
-                continue;
-            }
-            walk(&path, scanner, files_scanned, on_match);
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-
-        files_scanned.fetch_add(1, Ordering::Relaxed);
-
-        // A review found this used to call `scanner.scan_file(&path)`
-        // after only the lstat-based checks above - yara-x's own
-        // `scan_file` reopens the path itself with a plain `fs::File::open`
-        // (no `O_NOFOLLOW`), a second, separate resolution of the same
-        // path. Anything with write access to a directory being scanned
-        // could swap a symlink into place in the gap between the check
-        // and that reopen, making the daemon (running as root, since an
-        // on-demand scan can be pointed anywhere) read and report on an
-        // arbitrary target of the attacker's choosing instead of what was
-        // actually walked - the same class of bug the live fanotify
-        // monitors (`read_via_fd`) were already hardened against.
-        // `O_NOFOLLOW` makes the kernel enforce "final component is not a
-        // symlink" atomically as part of this single open, closing the
-        // window instead of racing it; reading and scanning through that
-        // one already-open handle (rather than re-deriving anything from
-        // `path` again) means nothing after this point can be swapped out
-        // from under us.
-        let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                debug!(path = %path.display(), error = %e, "opening file for scan failed (or it is a symlink), skipping");
-                continue;
-            }
-        };
-        let Ok(meta) = file.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > MAX_FILE_SIZE_BYTES {
-            debug!(path = %path.display(), size = meta.len(), "file exceeds scan size cap, skipping");
-            continue;
-        }
-        let mut content = Vec::new();
-        if let Err(e) = file.read_to_end(&mut content) {
-            debug!(path = %path.display(), error = %e, "reading file for scan failed, skipping");
-            continue;
-        }
-        let Ok(results) = scanner.scan(&content) else { continue };
-        let matched_rules: Vec<String> = results.matching_rules().map(|r| r.identifier().to_string()).collect();
-        if !matched_rules.is_empty() {
-            on_match(ScanMatch { path, matched_rules });
-        }
+    };
+    let Ok(results) = scanner.scan(&content) else { return };
+    let matched_rules: Vec<String> = results.matching_rules().map(|r| r.identifier().to_string()).collect();
+    if !matched_rules.is_empty() {
+        on_match(ScanMatch { path: path.to_path_buf(), matched_rules });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
 
     fn scratch_dir(suffix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("warden-scan-test-{suffix}-{}", std::process::id()));
@@ -263,6 +233,37 @@ mod tests {
         assert!(matches[0].matched_rules.contains(&"Eicar_Test_File".to_string()));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Defense-in-depth check for the iterative walk: the deepest tree the
+    /// filesystem lets us build must be walked without trouble. (The
+    /// original concern - a stack overflow in the old recursive walk - did
+    /// not reproduce: absolute paths cap the reachable depth at roughly
+    /// PATH_MAX/2 levels, well within a 2 MiB thread stack.)
+    #[test]
+    fn deeply_nested_tree_does_not_overflow_the_stack() {
+        let dir = std::env::temp_dir().join(format!("warden-scan-test-deep-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Build depth with relative mkdirat-style steps so we never hit
+        // PATH_MAX while creating it.
+        let mut fd = std::fs::File::open(&dir).unwrap();
+        use std::os::fd::AsFd;
+        // As deep as the filesystem allows (overlayfs/ext4 stop around
+        // PATH_MAX worth of "d/" components), capped at 5000.
+        for _ in 0..5000 {
+            if nix::sys::stat::mkdirat(fd.as_fd(), "d", nix::sys::stat::Mode::from_bits_truncate(0o755)).is_err() {
+                break;
+            }
+            let next = nix::fcntl::openat(fd.as_fd(), "d", nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY, nix::sys::stat::Mode::empty()).unwrap();
+            fd = std::fs::File::from(next);
+        }
+        let files_scanned = AtomicUsize::new(0);
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || scan_paths(std::slice::from_ref(&dir), None, &files_scanned, |_| {}).map(|_| dir))
+            .unwrap();
+        let dir = handle.join().expect("walk must not overflow a small stack").unwrap();
+        let _ = std::process::Command::new("rm").arg("-rf").arg(&dir).status();
     }
 
     #[test]

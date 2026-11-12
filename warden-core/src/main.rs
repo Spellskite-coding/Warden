@@ -9,14 +9,17 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing::{error, info};
 use warden_common::control_protocol::{ModuleStatusEntry, StatusInfo};
+use warden_common::health::Heartbeat;
 use warden_common::history::HistoryStore;
 use warden_common::notify::Notifier;
 use warden_common::quarantine::Quarantine;
 
+const DEFAULT_CONFIG_PATH: &str = "/etc/warden/config.toml";
+
 #[derive(Parser, Debug)]
 #[command(name = "warden", version, about = "Autonomous endpoint detection & response for Linux workstations")]
 struct Args {
-    #[arg(short, long, default_value = "/etc/warden/config.toml")]
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
     config: PathBuf,
 
     #[arg(short, long)]
@@ -126,12 +129,19 @@ async fn wait_ready(module: &'static str, ready_rx: tokio::sync::oneshot::Receiv
 /// task's own return value (rather than a side table) is what lets
 /// `JoinSet::join_next` in `main` identify which module just ended without
 /// a separate bookkeeping structure to keep in sync.
-fn spawn_module<F>(modules: &mut tokio::task::JoinSet<(&'static str, Result<()>)>, name: &'static str, run: F) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>>
+fn spawn_module<F>(
+    modules: &mut tokio::task::JoinSet<(&'static str, Result<()>)>,
+    heartbeats: &mut Vec<Heartbeat>,
+    name: &'static str,
+    run: F,
+) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>>
 where
-    F: FnOnce(tokio::sync::oneshot::Sender<std::result::Result<(), String>>) -> Result<()> + Send + 'static,
+    F: FnOnce(tokio::sync::oneshot::Sender<std::result::Result<(), String>>, Heartbeat) -> Result<()> + Send + 'static,
 {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    modules.spawn_blocking(move || (name, run(ready_tx)));
+    let heartbeat = Heartbeat::new(name);
+    heartbeats.push(heartbeat.clone());
+    modules.spawn_blocking(move || (name, run(ready_tx, heartbeat)));
     ready_rx
 }
 
@@ -201,6 +211,12 @@ async fn main() -> Result<()> {
             anyhow::bail!("mode must be \"monitor\" or \"enforce\", got {mode:?}");
         }
         let path = &args.config;
+        // Through pkexec this runs as root on behalf of a desktop user: it
+        // must only ever rewrite Warden's own config, never a file of the
+        // caller's choosing (`--config /etc/shadow --set-mode enforce`).
+        if std::env::var_os("PKEXEC_UID").is_some() && path != std::path::Path::new(DEFAULT_CONFIG_PATH) {
+            anyhow::bail!("--config cannot be overridden when invoked through pkexec");
+        }
         let data = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let new_line = format!("mode = \"{mode}\"");
         let mode_line_re = "mode";
@@ -220,7 +236,14 @@ async fn main() -> Result<()> {
         }
         let mut new_data = out_lines.join("\n");
         new_data.push('\n');
-        std::fs::write(path, new_data).with_context(|| format!("writing {}", path.display()))?;
+        // Atomic replace, keeping the file's existing permission bits: a
+        // crash mid-write must never leave a truncated config.toml (the
+        // daemon refuses to start on one).
+        let existing_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644)
+        };
+        warden_common::safe_fs::write_atomic(path, new_data.as_bytes(), existing_mode).with_context(|| format!("writing {}", path.display()))?;
 
         // Restart right away rather than leaving it for a separate,
         // later "Restart protection" click: this handler already got
@@ -232,13 +255,33 @@ async fn main() -> Result<()> {
         // installed on this machine (no eBPF toolchain at install time),
         // so their unit failing to restart shouldn't fail this whole
         // command - the config write already succeeded either way.
-        let restart = std::process::Command::new("systemctl")
-            .args(["restart", "warden.service", "warden-exec.service", "warden-network.service"])
-            .status();
+        // One `systemctl` call per unit: a single `systemctl restart a b c`
+        // is all-or-nothing - found on a test VM without the eBPF units,
+        // where "Unit warden-exec.service not found" made systemd refuse the
+        // WHOLE job, so warden.service itself was never restarted and kept
+        // running in the old mode while config.toml said otherwise. The
+        // optional eBPF units use `try-restart` (only if running) and their
+        // failure is reported but never blocks the main one.
+        let restart = std::process::Command::new("systemctl").args(["restart", "warden.service"]).status();
         match restart {
             Ok(status) if status.success() => println!("Set mode to {mode} in {} and restarted protection", path.display()),
             Ok(status) => println!("Set mode to {mode} in {} - restart returned {status}, check `systemctl status warden.service`", path.display()),
             Err(e) => println!("Set mode to {mode} in {} - could not run systemctl to restart: {e}", path.display()),
+        }
+        for optional in ["warden-exec.service", "warden-network.service"] {
+            let installed = std::process::Command::new("systemctl")
+                .args(["cat", optional])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if installed {
+                match std::process::Command::new("systemctl").args(["try-restart", optional]).status() {
+                    Ok(s) if s.success() => println!("Restarted {optional}"),
+                    Ok(s) => println!("{optional}: restart returned {s}"),
+                    Err(e) => println!("{optional}: could not run systemctl: {e}"),
+                }
+            }
         }
         return Ok(());
     }
@@ -250,7 +293,24 @@ async fn main() -> Result<()> {
     info!(mode = ?cfg.mode, target_user = %cfg.target_user, home = %target.home.display(), "loaded config");
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    let notifier = Notifier::new(target.uid, target.gid);
+    // Keyring sensor: the desktop helper (which runs as the user, the only
+    // identity allowed onto their session bus) reports Secret Service /
+    // KWallet reads; the infostealer module consumes them.
+    let (secret_sink, secret_source) = match warden_common::notify::secret_channel() {
+        Ok((sink, source)) => (Some(sink), Some(source)),
+        Err(e) => {
+            error!(error = %e, "could not create the keyring-sensor channel; keyring reads won't be watched");
+            (None, None)
+        }
+    };
+    let mut notifier = Notifier::new(target.uid, target.gid);
+    if let Some(sink) = secret_sink {
+        notifier = notifier.with_secret_sink(sink);
+    }
+    let notifier = std::sync::Arc::new(notifier);
+    if cfg.infostealer.enabled {
+        notifier.start();
+    }
     let history = HistoryStore::new(std::path::Path::new("/var/lib/warden/history.jsonl"))?;
     let quarantine = Quarantine::new(std::path::Path::new("/var/lib/warden/quarantine"))?;
     let dispatcher = tokio::spawn(dispatcher::run(event_rx, notifier, history.clone()));
@@ -259,33 +319,49 @@ async fn main() -> Result<()> {
     let home = target.home.clone();
 
     let mut modules: tokio::task::JoinSet<(&'static str, Result<()>)> = tokio::task::JoinSet::new();
+    let mut heartbeats: Vec<Heartbeat> = Vec::new();
 
     let ransomware_cfg = cfg.ransomware.clone();
     let ransomware_home = home.clone();
     let ransomware_tx = event_tx.clone();
     let (target_uid, target_gid) = (target.uid, target.gid);
-    let ransomware_ready = spawn_module(&mut modules, "ransomware", move |ready_tx| {
-        warden_ransomware::run(ransomware_cfg, &ransomware_home, mode, target_uid, target_gid, ransomware_tx, ready_tx)
+    let ransomware_ready = spawn_module(&mut modules, &mut heartbeats, "ransomware", move |ready_tx, hb| {
+        warden_ransomware::run(ransomware_cfg, &ransomware_home, mode, target_uid, target_gid, ransomware_tx, ready_tx, hb)
     });
 
     let persistence_home = home.clone();
     let persistence_user = cfg.target_user.clone();
     let persistence_tx = event_tx.clone();
-    let persistence_ready = spawn_module(&mut modules, "persistence", move |ready_tx| {
-        warden_persistence::run(persistence_home, persistence_user, mode, persistence_tx, ready_tx)
+    let persistence_ready = spawn_module(&mut modules, &mut heartbeats, "persistence", move |ready_tx, hb| {
+        warden_persistence::run(persistence_home, persistence_user, mode, persistence_tx, ready_tx, hb)
     });
 
     let privesc_cfg = cfg.privesc.clone();
     let privesc_home = home.clone();
     let privesc_tx = event_tx.clone();
-    let privesc_ready = spawn_module(&mut modules, "privesc", move |ready_tx| {
-        warden_privesc::run(privesc_cfg, &privesc_home, mode, privesc_tx, ready_tx)
+    let privesc_ready = spawn_module(&mut modules, &mut heartbeats, "privesc", move |ready_tx, hb| {
+        warden_privesc::run(privesc_cfg, &privesc_home, mode, privesc_tx, ready_tx, hb)
     });
 
     let yara_cfg = cfg.yara.clone();
     let yara_home = home.clone();
     let yara_tx = event_tx.clone();
-    let yara_ready = spawn_module(&mut modules, "yara", move |ready_tx| warden_yara::run(yara_cfg, &yara_home, mode, yara_tx, ready_tx));
+    // Not spawned at all when disabled: a module thread that returned
+    // immediately would be treated as a fatal module exit (see the
+    // supervision `select!` below).
+    let infostealer_ready = if cfg.infostealer.enabled {
+        let infostealer_cfg = cfg.infostealer.clone();
+        let infostealer_home = home.clone();
+        let infostealer_tx = event_tx.clone();
+        Some(spawn_module(&mut modules, &mut heartbeats, "infostealer", move |ready_tx, hb| {
+            warden_infostealer::run(infostealer_cfg, &infostealer_home, mode, target_uid, target_gid, infostealer_tx, ready_tx, hb, secret_source)
+        }))
+    } else {
+        info!("infostealer module disabled in config");
+        None
+    };
+
+    let yara_ready = spawn_module(&mut modules, &mut heartbeats, "yara", move |ready_tx, hb| warden_yara::run(yara_cfg, &yara_home, mode, yara_tx, ready_tx, hb));
 
     // Only tell systemd (and Restart=on-failure) we're up once at least one
     // module actually initialized - not just once its thread was spawned.
@@ -295,14 +371,20 @@ async fn main() -> Result<()> {
     // running, logged loudly above by wait_ready, rather than fatal - e.g.
     // a workstation with no /etc/cron.d yet shouldn't lose ransomware
     // protection over it.
-    let (ransomware_ok, persistence_ok, privesc_ok, yara_ok) = tokio::join!(
+    let (ransomware_ok, persistence_ok, privesc_ok, yara_ok, infostealer_ok) = tokio::join!(
         wait_ready("ransomware", ransomware_ready),
         wait_ready("persistence", persistence_ready),
         wait_ready("privesc", privesc_ready),
         wait_ready("yara", yara_ready),
+        async {
+            match infostealer_ready {
+                Some(rx) => wait_ready("infostealer", rx).await,
+                None => false,
+            }
+        },
     );
 
-    if !ransomware_ok && !persistence_ok && !privesc_ok && !yara_ok {
+    if !ransomware_ok && !persistence_ok && !privesc_ok && !yara_ok && !infostealer_ok {
         dispatcher.abort();
         modules.abort_all();
         anyhow::bail!("every detection module failed to initialize, refusing to report ready");
@@ -316,6 +398,7 @@ async fn main() -> Result<()> {
             ModuleStatusEntry { name: "persistence".to_string(), ready: persistence_ok },
             ModuleStatusEntry { name: "privesc".to_string(), ready: privesc_ok },
             ModuleStatusEntry { name: "yara".to_string(), ready: yara_ok },
+            ModuleStatusEntry { name: "infostealer".to_string(), ready: infostealer_ok },
         ],
     };
     // Best-effort, like the notifier: a failure to bind this socket (e.g.
@@ -336,21 +419,29 @@ async fn main() -> Result<()> {
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     info!("warden ready");
 
-    // If the unit sets WatchdogSec=, ping at half the requested interval
-    // (systemd's own recommended margin) so a genuinely wedged process -
-    // every module thread parked in a blocking read that never returns,
-    // for instance a fanotify group that stops delivering events without
-    // an explicit error - gets killed and restarted by systemd instead of
-    // sitting there silently not-detecting-anything forever. A no-op
-    // (`watchdog_enabled` returns `None`) when the unit doesn't set
-    // WatchdogSec=, so this is safe regardless of how the service file is
-    // configured.
+    // If the unit sets WatchdogSec=, ping at half the requested interval -
+    // but ONLY while every module that came up is still beating (see
+    // `warden_common::health`). The ping used to come from this task
+    // alone, so a module thread wedged forever (blocked on a FIFO, a full
+    // pipe, a hung mount) kept the ping going and systemd never restarted
+    // anything. Now a stale module stops the ping, and systemd's watchdog
+    // kills and restarts the service. A no-op when WatchdogSec= is unset.
+    let ready_names: Vec<&str> = [("ransomware", ransomware_ok), ("persistence", persistence_ok), ("privesc", privesc_ok), ("yara", yara_ok), ("infostealer", infostealer_ok)]
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(n, _)| *n)
+        .collect();
+    let watched: Vec<Heartbeat> = heartbeats.into_iter().filter(|h| ready_names.contains(&h.name())).collect();
     if let Some(interval) = sd_notify::watchdog_enabled() {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval / 2);
             tick.tick().await; // first tick fires immediately, skip it
             loop {
                 tick.tick().await;
+                if let Some(stale) = watched.iter().find(|h| h.is_stale()) {
+                    error!(module = stale.name(), seconds_since_last_beat = stale.age_secs(), "module appears wedged - withholding the watchdog ping so systemd restarts the service");
+                    continue;
+                }
                 let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
         });

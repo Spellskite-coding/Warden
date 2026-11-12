@@ -61,19 +61,56 @@ done
 # ---------------------------------------------------------------------------
 
 log "stopping and disabling Warden services"
-systemctl stop warden.service warden-exec.service warden-network.service 2>/dev/null || true
-systemctl disable warden.service warden-exec.service warden-network.service 2>/dev/null || true
+# One unit per call: `systemctl stop a b c` is all-or-nothing, and on a
+# machine without the optional eBPF units "Unit warden-exec.service not
+# loaded" made systemd refuse the whole job - warden.service kept running
+# while its binaries and unit file were deleted underneath it (found by the
+# systemd test suite on a VM without eBPF units).
+for unit in warden.service warden-exec.service warden-network.service; do
+    systemctl stop "$unit" 2>/dev/null || true
+    systemctl disable "$unit" 2>/dev/null || true
+done
 
 # ---------------------------------------------------------------------------
 # Step 2: systemd units
 # ---------------------------------------------------------------------------
+
+log "removing the polkit action"
+rm -f /usr/share/polkit-1/actions/org.warden.manage.policy
+
+# Infostealer decoy wallets: unlike the ransomware honeypots, their exact
+# paths are recorded by the daemon in $STATE_DIR/infostealer_decoys.json,
+# so they can be removed precisely - nothing is guessed. Each path is only
+# deleted if it still resolves to exactly itself (no symlink anywhere on
+# the way) and is a regular file; the now-empty decoy directories are then
+# removed with rmdir, which never touches a non-empty directory.
+DECOY_STATE="$STATE_DIR/infostealer_decoys.json"
+if [ -f "$DECOY_STATE" ]; then
+    log "removing infostealer decoy files"
+    # Every command here must tolerate "nothing to do": this script runs
+    # under `set -euo pipefail`, and an earlier version aborted the WHOLE
+    # uninstall right here - after the services were stopped, before the
+    # units and binaries were removed - because the last `rmdir` of the
+    # loop body legitimately fails when a parent directory isn't empty.
+    { grep -o '"/[^"]*"' "$DECOY_STATE" || true; } | tr -d '"' | while IFS= read -r decoy; do
+        if [ -f "$decoy" ] && [ ! -L "$decoy" ] && [ "$(realpath -e -- "$decoy" 2>/dev/null)" = "$decoy" ]; then
+            rm -f -- "$decoy"
+            parent="$(dirname -- "$decoy")"
+            rmdir -- "$parent" 2>/dev/null || true
+            rmdir -- "$(dirname -- "$parent")" 2>/dev/null || true
+        fi
+    done
+    rm -f "$DECOY_STATE"
+fi
 
 log "removing systemd units"
 rm -f "$SYSTEMD_DIR/warden.service" "$SYSTEMD_DIR/warden-exec.service" "$SYSTEMD_DIR/warden-network.service"
 rm -f "$SYSTEMD_DIR/warden.service.d/10-paths.conf"
 rmdir "$SYSTEMD_DIR/warden.service.d" 2>/dev/null || true
 systemctl daemon-reload 2>/dev/null || true
-systemctl reset-failed warden.service warden-exec.service warden-network.service 2>/dev/null || true
+for unit in warden.service warden-exec.service warden-network.service; do
+    systemctl reset-failed "$unit" 2>/dev/null || true
+done
 
 # ---------------------------------------------------------------------------
 # Step 3: binaries

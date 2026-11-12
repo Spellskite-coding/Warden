@@ -1,0 +1,6 @@
+mode = "enforce"
+target_user = "tester"
+
+[infostealer]
+# Short window so consecutive scenarios never add up to each other.
+window_secs = 5

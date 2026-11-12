@@ -1,0 +1,17 @@
+# Runtime test image for Warden's detection modules - built entirely from
+# the local debian:trixie base image (no package download), with the
+# release binaries copied in. Meant to be run with NO host bind mount at
+# all (a fanotify FAN_MARK_FILESYSTEM mark placed through a bind mount
+# would reach the host's filesystem) and a minimal capability set - see
+# docker/scenarios/README.md for the exact `docker run` line.
+FROM debian:trixie
+
+COPY setup.sh /tests/setup.sh
+RUN bash /tests/setup.sh
+
+COPY bin/warden bin/warden-notify-helper /usr/local/bin/
+COPY test-config.toml /etc/warden/config.toml
+COPY run.sh /tests/run.sh
+RUN chmod 755 /tests/run.sh
+
+CMD ["/tests/run.sh"]

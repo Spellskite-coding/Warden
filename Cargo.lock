@@ -2691,6 +2691,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nix 0.31.3",
  "sd-notify",
  "serde",
@@ -2700,6 +2701,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "warden-common",
+ "warden-infostealer",
  "warden-persistence",
  "warden-privesc",
  "warden-ransomware",
@@ -2715,6 +2717,20 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "serde_json",
+ "warden-common",
+]
+
+[[package]]
+name = "warden-infostealer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "nix 0.31.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "warden-common",
 ]
 

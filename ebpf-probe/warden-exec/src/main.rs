@@ -54,6 +54,11 @@ fn parse_event(bytes: &[u8]) -> Option<(i32, String)> {
 /// `filename` already IS the script path, not a link to follow) and for
 /// an ordinary binary invoked directly. See the call site's doc comment
 /// for why this deliberately does not consult `/proc/<pid>/exe`.
+fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
 fn resolve_symlink_target(filename: &str) -> Option<PathBuf> {
     let path = std::path::Path::new(filename);
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -61,41 +66,90 @@ fn resolve_symlink_target(filename: &str) -> Option<PathBuf> {
     }
     std::fs::canonicalize(path).ok()
 }
+/// Container runtimes legitimately re-execute themselves from a sealed
+/// memfd (runc's fix for CVE-2019-5736): a memfd exec whose PARENT is one
+/// of these, running from a root-owned system location, is expected. The
+/// memfd's own name is attacker-chosen, so it is never what's trusted.
+const CONTAINER_RUNTIME_PARENTS: &[&str] = &["containerd-shim-runc-v2", "containerd-shim", "containerd", "dockerd", "runc", "crun", "conmon", "podman"];
 
-async fn handle_exec(pid: i32, filename: &str, quarantine_path: &str, mode: Mode, quarantine: &Quarantine, notifier: &Notifier, history: &HistoryStore) {
-    if warden_common::exceptions::is_exempt(std::path::Path::new(filename))
-        || warden_common::exceptions::is_exempt(std::path::Path::new(quarantine_path))
-    {
-        return;
+fn is_trusted_runtime_parent(parent_exe: Option<&str>) -> bool {
+    let Some(p) = parent_exe else { return false };
+    let path = std::path::Path::new(p);
+    let in_system = ["/usr/", "/opt/", "/bin/", "/sbin/"].iter().any(|d| p.starts_with(d)) && !p.ends_with(" (deleted)");
+    in_system && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| CONTAINER_RUNTIME_PARENTS.contains(&n))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExecVerdict {
+    Clean,
+    Suspicious { reason: String, quarantine: Option<PathBuf> },
+}
+
+/// Decides whether one exec is suspicious.
+///
+/// `exe` is `readlink(/proc/<pid>/exe)` - the kernel-resolved, absolute
+/// path of the image now running - and is what's judged whenever it is
+/// available. A review found the module used to judge only the raw
+/// `filename` string passed to `execve`, which is whatever the caller
+/// wrote: `cd /tmp && ./payload` (filename `./payload`) and
+/// `memfd_create` + `fexecve` (filename `/dev/fd/N`) - the very
+/// "fileless" technique this module is named after - both went unseen.
+/// `filename` (and its symlink target) is only the fallback for a process
+/// that already exited before `/proc` could be read.
+fn classify_exec(filename: &str, exe: Option<&str>, parent_exe: Option<&str>, target: &warden_common::target::TargetUser) -> ExecVerdict {
+    use warden_common::heuristics::{is_memfd_exe, is_suspicious_exec_location};
+
+    if let Some(exe) = exe {
+        if is_memfd_exe(exe) {
+            if is_trusted_runtime_parent(parent_exe) {
+                return ExecVerdict::Clean;
+            }
+            return ExecVerdict::Suspicious { reason: format!("fileless execution from an anonymous memory file ({exe}), exec'd as {filename}"), quarantine: None };
+        }
+        if let Some(gone) = exe.strip_suffix(" (deleted)") {
+            // The binary was unlinked by the time the exec tracepoint's
+            // event was read - within milliseconds of running it: classic
+            // self-deleting dropper behaviour.
+            return ExecVerdict::Suspicious { reason: format!("binary deleted immediately after being executed: {gone}"), quarantine: None };
+        }
+        if is_suspicious_exec_location(exe, target) {
+            let reason = if exe == filename {
+                format!("process executed from a suspicious location: {exe}")
+            } else {
+                format!("process executed from a suspicious location: {exe} (exec'd as {filename})")
+            };
+            return ExecVerdict::Suspicious { reason, quarantine: Some(PathBuf::from(exe)) };
+        }
+        return ExecVerdict::Clean;
     }
 
-    let reason = if quarantine_path == filename {
-        format!("process executed from a suspicious location: {filename}")
-    } else {
-        format!("process executed from a suspicious location: {filename} (resolves to {quarantine_path})")
-    };
-    // Deliberately does NOT skip when the file no longer exists at this
-    // path: a process that unlinks its own binary right after exec'ing
-    // (classic self-deleting-malware evasion) would otherwise dodge
-    // detection entirely just because the quarantine step finds nothing
-    // to move - the process itself is still what matters, and
-    // response::handle_detection still kills it either way.
-    //
-    // Quarantines `quarantine_path` (the symlink-resolved real binary
-    // when one was available), not the raw tracepoint `filename`:
-    // `Quarantine::take` deliberately refuses to follow a symlink (its
-    // own separate TOCTOU defense), so quarantining a `filename` that is
-    // itself a symlink would only remove the link and leave the actual
-    // payload sitting at its target, re-usable via any new symlink.
-    let evt = response::handle_detection(
-        mode,
-        MODULE,
-        Severity::High,
-        pid,
-        &reason,
-        vec![std::path::PathBuf::from(quarantine_path)],
-        quarantine,
-    );
+    // Process already gone: best effort on what the tracepoint reported.
+    let resolved = resolve_symlink_target(filename);
+    let resolved_str = resolved.as_deref().and_then(|p| p.to_str());
+    if is_suspicious_exec_location(filename, target) || resolved_str.is_some_and(|r| is_suspicious_exec_location(r, target)) {
+        let q = resolved_str.unwrap_or(filename);
+        return ExecVerdict::Suspicious { reason: format!("process executed from a suspicious location: {filename}"), quarantine: Some(PathBuf::from(q)) };
+    }
+    ExecVerdict::Clean
+}
+
+
+async fn handle_exec(pid: i32, reason: &str, quarantine_path: Option<PathBuf>, mode: Mode, quarantine: &Quarantine, notifier: &Notifier, history: &HistoryStore) {
+    if let Some(q) = &quarantine_path {
+        if warden_common::exceptions::is_exempt(q) {
+            return;
+        }
+    }
+    if warden_common::exceptions::is_exempt_pid(pid) {
+        return;
+    }
+    // Deliberately does NOT skip when there is nothing to quarantine (a
+    // memfd, a self-deleted binary, or a file already gone): the running
+    // process is what matters, and `handle_detection` still kills it.
+    // `quarantine_path` is the kernel-resolved real binary, never a
+    // symlink (`Quarantine::take` refuses to follow one, so quarantining a
+    // link would leave the payload in place).
+    let evt = response::handle_detection(mode, MODULE, Severity::High, pid, reason, quarantine_path.into_iter().collect(), quarantine);
     if let Err(e) = history.record(&evt) {
         error!(id = evt.id, error = %e, "failed to persist detection event to history");
     }
@@ -182,13 +236,12 @@ async fn main() -> Result<()> {
                     // right here rather than through `pid`'s current
                     // state - no dependency on the process still existing
                     // or still being the same one.
-                    let resolved = resolve_symlink_target(&filename);
-                    let resolved_str = resolved.as_deref().and_then(|p| p.to_str());
-                    let suspicious = warden_common::heuristics::is_suspicious_exec_location(&filename, &target)
-                        || resolved_str.is_some_and(|r| warden_common::heuristics::is_suspicious_exec_location(r, &target));
-                    if suspicious {
-                        let quarantine_path = resolved_str.unwrap_or(&filename);
-                        handle_exec(pid, &filename, quarantine_path, cfg.mode, &quarantine, &notifier, &history).await;
+                    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+                    let exe_str = exe.as_deref().and_then(|p| p.to_str());
+                    let parent_exe = parent_pid(pid).and_then(|pp| std::fs::read_link(format!("/proc/{pp}/exe")).ok());
+                    let parent_str = parent_exe.as_deref().and_then(|p| p.to_str());
+                    if let ExecVerdict::Suspicious { reason, quarantine: q } = classify_exec(&filename, exe_str, parent_str, &target) {
+                        handle_exec(pid, &reason, q, cfg.mode, &quarantine, &notifier, &history).await;
                     }
                 }
                 guard.clear_ready();
@@ -232,6 +285,38 @@ mod tests {
         let (pid, filename) = parse_event(&bytes).expect("should parse");
         assert_eq!(pid, 1234);
         assert_eq!(filename, "/bin/cat");
+    }
+
+    #[test]
+    fn relative_exec_from_tmp_is_judged_by_the_resolved_exe() {
+        let v = classify_exec("./payload", Some("/tmp/payload"), Some("/usr/bin/bash"), &test_target());
+        assert!(matches!(v, ExecVerdict::Suspicious { quarantine: Some(ref q), .. } if q == std::path::Path::new("/tmp/payload")));
+    }
+
+    #[test]
+    fn memfd_exec_is_flagged_without_anything_to_quarantine() {
+        let v = classify_exec("/dev/fd/3", Some("/memfd:x (deleted)"), Some("/home/tester/Downloads/dropper"), &test_target());
+        assert!(matches!(v, ExecVerdict::Suspicious { quarantine: None, .. }));
+    }
+
+    #[test]
+    fn runc_memfd_reexec_under_a_system_container_shim_is_clean() {
+        let v = classify_exec("/proc/self/exe", Some("/memfd:runc_cloned:/proc/self/exe (deleted)"), Some("/usr/bin/containerd-shim-runc-v2"), &test_target());
+        assert_eq!(v, ExecVerdict::Clean);
+        // ... but the same memfd name under an arbitrary parent is not.
+        let v = classify_exec("/proc/self/exe", Some("/memfd:runc_cloned:/proc/self/exe (deleted)"), Some("/tmp/containerd-shim-runc-v2"), &test_target());
+        assert!(matches!(v, ExecVerdict::Suspicious { .. }));
+    }
+
+    #[test]
+    fn self_deleting_binary_is_flagged() {
+        let v = classify_exec("/home/tester/x", Some("/home/tester/x (deleted)"), None, &test_target());
+        assert!(matches!(v, ExecVerdict::Suspicious { quarantine: None, .. }));
+    }
+
+    #[test]
+    fn system_binary_is_clean() {
+        assert_eq!(classify_exec("ls", Some("/usr/bin/ls"), Some("/usr/bin/bash"), &test_target()), ExecVerdict::Clean);
     }
 
     #[test]

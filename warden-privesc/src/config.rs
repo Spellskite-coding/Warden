@@ -42,6 +42,10 @@ impl WatchDirs {
         self.system_bin_dirs.iter().any(|d| path.starts_with(d))
     }
 
+    pub fn is_quarantine_dir(&self, path: &Path) -> bool {
+        self.quarantine_dirs.iter().any(|d| path.starts_with(d))
+    }
+
     pub fn all(&self) -> Vec<PathBuf> {
         self.system_bin_dirs.iter().chain(self.quarantine_dirs.iter()).cloned().collect()
     }

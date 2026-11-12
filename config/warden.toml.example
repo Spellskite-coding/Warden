@@ -29,3 +29,16 @@ target_user = "changeme"
 # [[ransomware.trusted_executables]]
 # path = "/usr/bin/restic"
 # sha256 = "..."
+
+# [infostealer]
+# Detects processes harvesting credential stores (browser logins/cookies,
+# crypto wallets, SSH/GPG keys, cloud and developer tokens, messenger
+# sessions, desktop keyrings). Every key is optional; defaults shown.
+# enabled = true
+# window_secs = 30              # rolling window for counting distinct stores
+# group_store_threshold = 3     # distinct stores read by one job (process group)
+# global_store_threshold = 5    # distinct stores read across all untrusted processes
+# decoys = true                 # plant decoy wallets where no real wallet app is installed
+# prevention = true             # enforce mode: refuse the credential-file open that crosses
+#                               # the threshold, and every decoy open (fanotify permission events)
+# harden_ptrace = true          # enforce mode: raise kernel.yama.ptrace_scope 0 -> 1 (memory theft)

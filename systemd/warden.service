@@ -1,5 +1,5 @@
 [Unit]
-Description=Warden EDR - core detection (ransomware, persistence, privesc, yara)
+Description=Warden EDR - core detection (ransomware, persistence, privesc, yara, infostealer)
 After=network.target local-fs.target
 # Without an explicit interval/burst, a crash-loop (e.g. every module
 # failing to init on a broken config) hits systemd's compiled-in default
@@ -17,12 +17,18 @@ Type=notify
 ExecStart=/usr/local/bin/warden
 Restart=on-failure
 RestartSec=2
-# Pings sent from a tokio task in main() at half this interval (see
-# main.rs) - lets systemd kill and restart a process wedged in a way
-# that isn't a clean error (every module thread stuck in a blocking
-# kernel read that never returns) instead of it sitting there silently
-# not-detecting-anything forever.
+# Pinged from main() at half this interval, but only while every module
+# that came up is still beating (warden_common::health) - a module thread
+# wedged in a way that isn't a clean error stops the ping, and systemd
+# kills and restarts the service instead of it silently not detecting
+# anything forever.
 WatchdogSec=30
+# fanotify hands the daemon a new file descriptor for every event it
+# delivers, across several modules at once: running out of descriptors
+# means lost events (and, after repeated read failures, a module exit).
+# The control socket is additionally capped at a handful of concurrent
+# connections so a local client can't eat into this budget.
+LimitNOFILE=65536
 # Root is required: fanotify filesystem-wide marks, killing/quarantining
 # arbitrary user processes, and stripping setuid bits all need it - see
 # PROGRESS.md for why this is accepted rather than fought with

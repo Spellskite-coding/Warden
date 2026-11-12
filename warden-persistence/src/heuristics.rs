@@ -1,5 +1,34 @@
 use warden_common::event::Severity;
 
+struct Patterns {
+    fetch: [String; 2],
+    pipe_to_shell: [String; 5],
+    dev_socket: [String; 2],
+    netcat_exec: [String; 3],
+    base64_decode: [String; 3],
+    chmod_wide: [String; 3],
+}
+
+/// The needles, stored XOR-encoded in the binary (`warden_common::hidden!`)
+/// and decoded once: as plain literals they made the `warden` binary itself
+/// match the netcat/base64/reverse-shell YARA rules (see `warden_common::obf`).
+fn patterns() -> &'static Patterns {
+    use warden_common::hidden;
+    static P: std::sync::OnceLock<Patterns> = std::sync::OnceLock::new();
+    P.get_or_init(|| Patterns {
+        fetch: [hidden!("curl "), hidden!("wget ")],
+        pipe_to_shell: [hidden!("| sh"), hidden!("|sh"), hidden!("| bash"), hidden!("|bash"), hidden!("| $shell")],
+        dev_socket: [hidden!("/dev/tcp/"), hidden!("/dev/udp/")],
+        netcat_exec: [hidden!("nc -e"), hidden!("ncat -e"), hidden!("nc.traditional -e")],
+        base64_decode: [hidden!("base64 -d"), hidden!("base64 --decode"), hidden!("base64 -di")],
+        chmod_wide: [hidden!("chmod +x"), hidden!("chmod 777"), hidden!("chmod a+rwx")],
+    })
+}
+
+fn any_of(line: &str, needles: &[String]) -> bool {
+    needles.iter().any(|n| line.contains(n.as_str()))
+}
+
 /// Scores one newly-added line for suspicious content. Best-effort and
 /// deliberately looks for *combinations* rather than single keywords
 /// (`curl` alone is extremely common in legitimate scripts; `curl` piped
@@ -7,26 +36,25 @@ use warden_common::event::Severity;
 /// heuristic that will otherwise cry wolf on every second dotfile edit.
 fn score_line(line: &str) -> Option<(Severity, &'static str)> {
     let l = line.to_lowercase();
+    let p = patterns();
 
-    let fetches = l.contains("curl ") || l.contains("wget ");
-    let pipes_to_shell = l.contains("| sh") || l.contains("|sh") || l.contains("| bash") || l.contains("|bash") || l.contains("| $shell");
-    if fetches && pipes_to_shell {
+    if any_of(&l, &p.fetch) && any_of(&l, &p.pipe_to_shell) {
         return Some((Severity::High, "downloads a remote script and pipes it directly into a shell"));
     }
 
-    if l.contains("/dev/tcp/") || l.contains("/dev/udp/") {
+    if any_of(&l, &p.dev_socket) {
         return Some((Severity::High, "bash TCP/UDP device pseudo-file, a common reverse-shell pattern"));
     }
 
-    if l.contains("nc -e") || l.contains("ncat -e") || l.contains("nc.traditional -e") {
+    if any_of(&l, &p.netcat_exec) {
         return Some((Severity::High, "netcat with -e (binds a shell to a socket)"));
     }
 
-    if l.contains("base64 -d") || l.contains("base64 --decode") || l.contains("base64 -di") {
+    if any_of(&l, &p.base64_decode) {
         return Some((Severity::Medium, "decodes a base64 blob, a common obfuscation technique"));
     }
 
-    if l.contains("chmod +x") || l.contains("chmod 777") || l.contains("chmod a+rwx") {
+    if any_of(&l, &p.chmod_wide) {
         return Some((Severity::Medium, "makes a file broadly executable"));
     }
 

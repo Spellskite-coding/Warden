@@ -30,30 +30,87 @@ design decision and the reasoning behind it.
   drawn from independent word pools) planted among real user
   directories. Entropy sampling reads three spread-out zones of each
   file (start, middle, end) and keeps the maximum, so prefixing a file
-  with a plaintext header can't hide an encrypted payload.
+  with a plaintext header can't hide an encrypted payload; within each
+  zone the share of random-looking 256-byte blocks also counts, so
+  intermittent encryption (every other block) is caught too. A script
+  encrypting one file per short-lived child process is stopped as a
+  whole, not just the child. New, structurally complete JPEG/PNG/ZIP/PDF
+  files (a photo import, unpacked documents) are not counted. Known
+  limit: an attack slower than the burst threshold (15 files in 10 s) is
+  not detected.
 - **Persistence** (`warden-persistence`): inotify-based monitoring of
-  cron, sudoers.d, systemd units, XDG autostart entries, profile.d, and
-  shell rc files for new or modified entries, with heuristics for
-  obviously suspicious content (reverse-shell one-liners, curl-pipe-shell,
-  etc.) and diffing against a baseline to catch subtle appended lines.
+  cron (including `cron.hourly`/`daily`/`weekly`/`monthly` and
+  `anacrontab`), sudoers.d, systemd units (system and user, including the
+  contents of existing `*.d` drop-in directories), XDG autostart entries,
+  profile.d, `ld.so.preload`/`ld.so.conf.d`, udev rules, `rc.local`,
+  MOTD and APT hook scripts, `environment.d`/`.pam_environment`,
+  `~/.ssh/rc` and shell/X session rc files for new or modified entries.
+  A watched directory that doesn't exist yet (`~/.config/autostart` on a
+  fresh desktop) is picked up the moment it is created. Files are read
+  without following symlinks or blocking on FIFOs, with a size cap.
+  Heuristics flag obviously suspicious content (reverse-shell one-liners,
+  curl-pipe-shell, etc.), and diffing against a baseline catches subtle
+  appended lines.
   Existing dotfiles are always report-only (never auto-reverted — a
   botched revert of `/etc/sudoers` could lock every admin out); a brand
   new file in a unit directory (cron.d, sudoers.d, autostart) is safe to
   quarantine outright.
-- **Privilege escalation** (`warden-privesc`): polls for new setuid/setgid
-  binaries and unexpected files dropped in system binary directories,
+- **Privilege escalation** (`warden-privesc`): event-driven - inotify
+  `IN_ATTRIB` on the system binary directories sees a `chmod u+s` the
+  instant it happens, fanotify `FAN_CLOSE_WRITE` (with a delayed
+  re-check) covers `/tmp`, `/var/tmp`, `/dev/shm` and `$HOME`, and a slow,
+  per-root-bounded safety sweep that never crosses mount points backs
+  both up. Detects new setuid/setgid binaries and unexpected files dropped
+  in system binary directories,
   distinguishing an existing system binary gaining the bit (GTFOBins-style
   — the bit is stripped, the binary kept) from a brand new setuid file
   (quarantined).
 - **Malware signatures** (`warden-yara`): YARA-based scanning, both live
-  (fanotify, on file close) and on-demand (`StartScan` over the control
-  socket, restricted to the caller's own home directory and `/tmp`, with
-  a symlink-root check and a 100 MB file-size cap against abuse).
+  (fanotify, on file close; files over 64 MB are skipped rather than
+  loaded into memory; quarantine follows the file if it is renamed right
+  after being written) and on-demand (`StartScan` over the control
+  socket, restricted to the caller's own home directory and `/tmp`, and
+  run with the *caller's* filesystem credentials - `setfsuid` on the scan
+  thread - so it can never read a file the user couldn't). Built-in rules
+  include a Linux infostealer rule (several credential-store paths *and*
+  an exfiltration channel).
+- **Infostealers** (`warden-infostealer`): watches the credential stores
+  Linux stealers go after - Firefox and Chromium-family browsers (Chrome,
+  Chromium, Brave, Edge, Vivaldi, Opera; native, Flatpak and Snap),
+  browser wallet extensions, Electrum/Bitcoin Core/Ethereum/Exodus wallets,
+  KeePass/KeePassXC databases (found from the applications' own config and
+  a bounded home-directory search), Bitwarden, SSH and GnuPG private keys,
+  AWS/GCloud/Azure/Kubernetes/rclone/Terraform/Vault/s3cmd credentials,
+  Docker/git/npm/PyPI/GitHub CLI tokens, FileZilla, Remmina, PostgreSQL and
+  MySQL client passwords, Discord/Telegram/Signal/Slack/Pidgin sessions,
+  Steam, GNOME Keyring and KWallet. Each store has an allowlist of the
+  programs that legitimately open it (by name *and* root-owned install
+  location; interpreters are never trusted). One job (process group) - or
+  the system as a whole, at a higher threshold - opening several
+  *distinct* stores from untrusted processes within a short window is an
+  alert. **In enforce mode the open that crosses the threshold is refused
+  before anything is read** (fanotify permission events on the secret files
+  themselves - never on `$HOME` or a whole profile directory, so ordinary
+  file access never waits on Warden; if the daemon dies, nothing stays
+  blocked), the job and the script or dropped binary driving it are
+  stopped, and that program quarantined. Decoy wallets are planted where no
+  real wallet application is installed: opening one is refused and is a
+  critical alert. The **desktop keyring** is watched too: the notification
+  helper (the only Warden process allowed on the user's session bus)
+  passively monitors Secret Service / KWallet reads, so a non-browser
+  process asking for a browser's "Safe Storage" master key - the Linux way
+  to decrypt Chrome's passwords and cookies without opening the files - is
+  an alert. In enforce mode `kernel.yama.ptrace_scope` is raised from 0 to
+  1, closing in-memory theft from the browser. Credential contents are
+  never read by Warden.
 - **Fileless exec & network** (`ebpf-probe/`, optional): eBPF tracepoints
   on `sched_process_exec` and `inet_sock_set_state` for exec/network
   visibility beyond what filesystem watching alone can see — a process
-  launched from `/tmp` or `~/Downloads` gets killed and quarantined on
-  execution; the same binary later opening an outbound connection is a
+  launched from `/tmp`, `/dev/shm` or `~/Downloads` (judged on the
+  kernel-resolved `/proc/<pid>/exe`, so `cd /tmp && ./payload` counts),
+  executed from an anonymous memory file (`memfd_create` + `fexecve`), or
+  whose binary deletes itself right after starting gets killed (and,
+  when there is a file, quarantined) on execution; the same binary later opening an outbound connection is a
   second, independent line of defense if the first one was somehow
   missed. Needs a nightly Rust toolchain + `bpf-linker`; the rest of
   Warden works fully without it.
@@ -71,14 +128,16 @@ flowchart TB
     subgraph kernel["Linux kernel"]
         fanotify["fanotify\n(FAN_CLOSE_WRITE)"]
         inotify["inotify"]
-        poll["polling (5s)"]
+        inotify2["inotify IN_ATTRIB +\nfanotify FAN_CLOSE_WRITE"]
+        fanopen["fanotify FAN_OPEN\n(credential-store dirs)"]
         ebpf["eBPF tracepoints\nsched_process_exec /\ninet_sock_set_state"]
     end
 
     fanotify --> ransom["warden-ransomware"]
     fanotify --> yara["warden-yara"]
     inotify --> persist["warden-persistence"]
-    poll --> privesc["warden-privesc"]
+    inotify2 --> privesc["warden-privesc"]
+    fanopen --> stealer["warden-infostealer"]
     ebpf --> exec["warden-exec"]
     ebpf --> net["warden-network"]
 
@@ -86,6 +145,7 @@ flowchart TB
     persist --> core
     privesc --> core
     yara --> core
+    stealer --> core
 
     core -->|"kill (pidfd) +\nquarantine"| response["response"]
     core -->|DetectionEvent| history["history.jsonl"]
@@ -203,11 +263,49 @@ docker run --rm -v "$PWD:/build" \
   "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings"
 ```
 
-[`.github/workflows/test.yml`](.github/workflows/test.yml) runs the same
-build/test/clippy/`cargo-audit` checks automatically on every push and
-pull request (not inside the Docker build container there, but on a
-plain `ubuntu-latest` runner with the GTK4/libadwaita dev packages
-installed directly).
+Everything builds offline (`--offline`) from the cached registry volume.
+
+### End-to-end scenarios
+
+`docker/scenarios/` holds an end-to-end suite that runs the real daemon
+in enforce mode and plays each attack as an unprivileged user - all of
+them simulations (fake credentials, random bytes, EICAR, bash scripts),
+never real malware: infostealer sweeps (per job, spread over unrelated
+process groups, decoy wallets), encryption bursts driven by a script,
+setuid drops, persistence in directories created after startup,
+FIFO/symlink tricks, a restore redirected through a symlink, a
+rename-after-close evasion, a 300 MB file, a control-socket connection
+flood, an on-demand scan oracle attempt and a stopped notification
+helper. `docker/Dockerfile.test.trixie` builds a test image from the
+local `debian:trixie` base with no download; run it with **no host bind
+mount** (a fanotify filesystem mark placed through one would reach the
+host's filesystem), no network and a minimal capability set:
+
+```sh
+docker run --rm --network none --cap-drop ALL \
+  --cap-add SYS_ADMIN --cap-add KILL --cap-add CHOWN --cap-add FOWNER \
+  --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
+  --security-opt no-new-privileges --memory 1g --pids-limit 512 \
+  warden-test:trixie
+```
+
+`CAP_SYS_PTRACE` is withheld there, so the one check that needs to
+identify another user's executable is reported as SKIP.
+
+The full campaign (`vm-run-all.sh`) runs on an isolated VM: the unit
+tests (test executables built offline and copied over, including a scan
+of the shipped binaries with Warden's own rules - signatures are stored
+XOR-encoded so Warden never matches itself), the end-to-end scenarios,
+`run-regression.sh` (every bypass found by earlier audits, replayed),
+`run-efficacy.sh` (files lost before an attack is stopped, known evasion
+techniques, false positives on ordinary workloads - see PROGRESS.md for
+the latest figures), `run-exec.sh` and `run-systemd.sh` (real service,
+the drop-in generated from `install.sh`, mode switch, sandboxed
+quarantine, real `uninstall.sh`). That check, and
+the eBPF exec scenarios (`run-exec.sh` - an eBPF tracepoint is global to
+the kernel, so it must never be loaded from a container sharing the
+host's), run on an isolated VM through `vm-run-all.sh`, which also
+cleans the VM up afterwards.
 
 ## Installing (on a real machine)
 
@@ -251,8 +349,8 @@ red-team audits, one external community audit, and a dedicated SAST pass
 (fanotify TOCTOU windows, package-manager spoofing, honeypot naming,
 burst-detector bypasses, control-socket oracles, an overlong-filename
 quarantine bypass, and more — every one confirmed live and fixed; see
-[PROGRESS.md](PROGRESS.md) for the full list). All four core detection
-modules, the GUI, desktop notifications, the control socket, quarantine
+[PROGRESS.md](PROGRESS.md) for the full list). All five core detection
+modules (ransomware, persistence, privesc, YARA, infostealer), the GUI, desktop notifications, the control socket, quarantine
 with cross-process locking, and the installer/uninstaller are implemented
 and tested. Not yet done: a simplified Sigma-rule detection layer,
 `setcap`-based capability tracking for privesc (SUID/SGID only today),

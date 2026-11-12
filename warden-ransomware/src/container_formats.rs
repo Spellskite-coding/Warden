@@ -37,6 +37,39 @@ pub fn is_known_container_format(sample: &[u8]) -> bool {
     KNOWN_CONTAINER_MAGIC.iter().any(|magic| sample.starts_with(magic))
 }
 
+/// Whether a file that starts with a known container signature also ENDS
+/// the way a genuine file of that format does: JPEG end-of-image marker,
+/// PNG `IEND` chunk, ZIP end-of-central-directory record, PDF `%%EOF`.
+/// `tail` is the file's last sampled bytes. A forgery that only prepends a
+/// magic number over ciphertext fails this; it is used (together with
+/// "newly created") to stop counting genuine imports - copying a camera
+/// card into Pictures, unpacking documents - as encryption bursts.
+pub fn is_structurally_complete(head: &[u8], tail: &[u8]) -> bool {
+    let tail_window = |n: usize| &tail[tail.len().saturating_sub(n)..];
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    if head.starts_with(b"\xFF\xD8\xFF") {
+        return contains(tail_window(32), b"\xFF\xD9");
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return contains(tail_window(32), b"IEND");
+    }
+    if head.starts_with(b"PK\x03\x04") {
+        return contains(tail_window(2048), b"PK\x05\x06");
+    }
+    if head.starts_with(b"%PDF") {
+        return contains(tail_window(1024), b"%%EOF");
+    }
+    false
+}
+
+/// Executables and static libraries: dense machine code makes their
+/// sub-blocks look random-ish, so the intermittent-encryption block check
+/// (`entropy::random_block_fraction`) is not applied to them - a build
+/// writing object files into a watched directory is not encryption.
+pub fn is_code_object(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF") || head.starts_with(b"!<arch>\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +90,26 @@ mod tests {
     fn does_not_flag_random_ciphertext_as_a_container() {
         let ciphertext = [0xA3u8, 0x7Fu8, 0x01u8, 0x9Cu8, 0x44u8, 0x88u8, 0x12u8, 0xEEu8];
         assert!(!is_known_container_format(&ciphertext));
+    }
+
+    #[test]
+    fn genuine_endings_are_recognised_and_bare_magic_is_not() {
+        let mut jpeg = b"\xFF\xD8\xFF\xE0".to_vec();
+        jpeg.extend_from_slice(&[0x42; 100]);
+        assert!(!is_structurally_complete(&jpeg, &jpeg), "magic over random-ish content, no EOI");
+        jpeg.extend_from_slice(b"\xFF\xD9");
+        assert!(is_structurally_complete(&jpeg, &jpeg));
+        let zip_forgery = b"PK\x03\x04\x01\x02\x03\x04".to_vec();
+        assert!(!is_structurally_complete(&zip_forgery, &zip_forgery));
+        assert!(is_structurally_complete(b"%PDF-1.7", b"...trailer\n%%EOF\n"));
+        assert!(!is_structurally_complete(b"\xA3\x7F", b"\xFF\xD9"), "no known head");
+    }
+
+    #[test]
+    fn code_objects_are_recognised() {
+        assert!(is_code_object(b"\x7fELF\x02\x01"));
+        assert!(is_code_object(b"!<arch>\n/   "));
+        assert!(!is_code_object(b"PK\x03\x04"));
     }
 
     #[test]

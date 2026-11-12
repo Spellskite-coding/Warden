@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::io::{Seek, SeekFrom};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,16 @@ use crate::rules;
 const MODULE: &str = "yara";
 
 const WATCHED_EVENTS: MaskFlags = MaskFlags::FAN_CLOSE_WRITE;
+
+/// Largest file the live monitor reads into memory to scan. The live path
+/// used to `read_to_end` with no bound at all (the on-demand scan already
+/// had a cap): finishing a multi-gigabyte download into a watched
+/// directory - or any process deliberately writing a huge file into
+/// `/tmp` - made the root daemon allocate the whole thing, and an OOM kill
+/// there takes every detection module down at once. Larger files are
+/// skipped (logged at debug); malware droppers and scripts are orders of
+/// magnitude smaller than this.
+const MAX_LIVE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 fn is_under_watch_dirs(path: &Path, watch_dirs: &[PathBuf]) -> bool {
     watch_dirs.iter().any(|w| path.starts_with(w))
@@ -40,25 +50,14 @@ fn is_under_watch_dirs(path: &Path, watch_dirs: &[PathBuf]) -> bool {
 /// handling of the original) reads the bytes that were ACTUALLY closed,
 /// regardless of anything that happens to the path afterward.
 fn read_via_fd(fd: BorrowedFd) -> std::io::Result<Vec<u8>> {
-    // SAFETY: `dup` on a valid, currently-open fd returns either a fresh
-    // fd this call uniquely owns, or -1/errno on failure - no other
-    // precondition to uphold. The original `fd` is untouched either way.
     let dup_fd = unsafe { libc::dup(fd.as_raw_fd()) };
     if dup_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: a non-negative return from dup(2) is a freshly duplicated
-    // fd this call uniquely owns - exactly what OwnedFd::from_raw_fd
-    // requires.
     let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
     let mut file = std::fs::File::from(owned);
-    // fanotify hands back the fd already positioned wherever the writer
-    // left it (typically EOF right after a close-for-write) - seek back
-    // to the start explicitly rather than assuming offset 0.
     file.seek(SeekFrom::Start(0))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
+    warden_common::safe_fs::read_file_capped(file, MAX_LIVE_SCAN_BYTES, Path::new("<fanotify event fd>"))
 }
 
 /// One-time setup: initialize the fanotify group, mark the filesystem(s)
@@ -109,6 +108,7 @@ pub fn run(
     mode: Mode,
     event_tx: tokio::sync::mpsc::UnboundedSender<warden_common::event::DetectionEvent>,
     ready_tx: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    heartbeat: warden_common::health::Heartbeat,
 ) -> Result<()> {
     let watch_dirs = cfg.resolve_watch_dirs(home);
     if watch_dirs.is_empty() {
@@ -130,12 +130,19 @@ pub fn run(
 
     let own_pid = std::process::id() as i32;
     let mut scanner = yara_x::Scanner::new(&compiled_rules);
+    scanner.set_timeout(crate::scan::SCAN_TIMEOUT);
     info!(?mode, watch_dirs = ?watch_dirs, "yara monitor loop started");
 
     const MAX_CONSECUTIVE_READ_FAILURES: u32 = 20;
     let mut consecutive_failures = 0u32;
 
     loop {
+        heartbeat.beat();
+        match warden_common::health::wait_readable(group.as_fd()) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => warn!(error = %e, "poll on fanotify group failed"),
+        }
         let events = match group.read_events() {
             Ok(ev) => {
                 consecutive_failures = 0;
@@ -195,6 +202,9 @@ pub fn run(
                 continue;
             }
 
+            // Quarantine wherever the scanned inode lives NOW, not where it
+            // was when the event fired (see `current_path_of_fd`).
+            let path = warden_common::safe_fs::current_path_of_fd(fd, &path);
             let summary = format!("file matched {} YARA rule(s): {}", matched.len(), path.display());
             let detail = matched.join(", ");
             let evt = response::handle_file_only_detection(mode, MODULE, Severity::Critical, &summary, &detail, &path, &quarantine);

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Dedicated action for every privileged Warden operation the GUI performs
+  through `pkexec /usr/local/bin/warden ...` (add/remove exception, restore
+  or quarantine a file, switch protection mode). Without it, pkexec falls
+  back to its generic "run a program as another user" prompt, which tells
+  the person typing the admin password nothing about what they approve -
+  exactly what malware running as the desktop user would rely on when
+  calling `pkexec warden --add-exception <itself>` and hoping for a
+  reflexive password entry. `auth_admin` (never `auth_admin_keep`): every
+  single action asks again.
+-->
+<policyconfig>
+  <vendor>Warden EDR</vendor>
+  <action id="org.warden.manage">
+    <description>Change Warden EDR protection</description>
+    <message>Authentication is required to change Warden's protection (add or remove an exception, restore or quarantine a file, or switch between monitor and enforce mode). Only continue if YOU just requested this in the Warden window.</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/warden</annotate>
+  </action>
+</policyconfig>

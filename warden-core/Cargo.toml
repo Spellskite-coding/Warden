@@ -14,6 +14,7 @@ warden-ransomware = { path = "../warden-ransomware" }
 warden-persistence = { path = "../warden-persistence" }
 warden-privesc = { path = "../warden-privesc" }
 warden-yara = { path = "../warden-yara" }
+warden-infostealer = { path = "../warden-infostealer" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,5 +23,6 @@ tokio = { workspace = true, features = ["net", "io-util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 nix = { workspace = true }
+libc = { workspace = true }
 clap = { workspace = true }
 sd-notify = { workspace = true }

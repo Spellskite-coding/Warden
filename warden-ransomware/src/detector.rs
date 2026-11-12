@@ -256,10 +256,22 @@ impl Detector {
         files
     }
 
-    pub fn forget(&mut self, pid: i32) {
-        self.recent_writes_by_pid.remove(&pid);
-        self.recent_container_format_writes_by_pid.remove(&pid);
+    /// Clears every burst counter (not the plaintext baseline) once a
+    /// burst has been acted on. Without this, the per-directory and global
+    /// windows stayed full after a detection, so every single further write
+    /// in the window re-triggered a fresh "burst" - one alert, one
+    /// notification and one history record per file.
+    pub fn reset_after_burst(&mut self) {
+        self.recent_writes_by_pid.clear();
+        self.recent_writes_by_dir.clear();
+        self.recent_writes_global.clear();
+        self.recent_writes_global_unbaselined.clear();
+        self.recent_container_format_writes_by_pid.clear();
+        self.recent_container_format_writes_by_dir.clear();
+        self.recent_container_format_writes_global.clear();
+        self.recent_container_format_writes_global_unbaselined.clear();
     }
+
 
     /// Drops every per-PID/per-directory outer entry whose tracked writes
     /// have all aged out of the burst window.
@@ -470,6 +482,19 @@ mod tests {
             verdict = d.observe_high_entropy_write(70_000 + i, Path::new(&format!("/home/test/Pictures/photo_{i}.raw")));
         }
         assert!(matches!(verdict, Verdict::Burst { .. }), "a directory that only ever holds container-format content must still be covered by the global counter");
+    }
+
+    /// After a burst is acted on, the next write must NOT immediately count
+    /// as yet another burst (one alert per file afterwards was the bug).
+    #[test]
+    fn counters_restart_from_zero_after_a_burst() {
+        let mut d = detector_with_threshold(5);
+        for i in 0..5 {
+            d.observe_high_entropy_write(10_000 + i, Path::new(&format!("/home/test/Documents/f{i}.enc")));
+        }
+        d.reset_after_burst();
+        let v = d.observe_high_entropy_write(20_000, Path::new("/home/test/Documents/next.enc"));
+        assert_eq!(v, Verdict::Clean);
     }
 
     /// Regression test for the memory-leak finding: a PID that writes

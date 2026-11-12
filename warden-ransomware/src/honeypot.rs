@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
+
+use nix::fcntl::{openat, OFlag};
+use nix::sys::stat::{mkdirat, Mode};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -303,111 +307,134 @@ pub fn home_honeypot_path(home: &Path) -> PathBuf {
 pub fn provision(paths: &[PathBuf], target_uid: u32, target_gid: u32) -> Result<HashSet<PathBuf>> {
     let mut set = HashSet::new();
     for p in paths {
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating parent dir for honeypot {}", p.display()))?;
-            // The honeypot now lives in its own dedicated subfolder
-            // (see `honeypot_path`), which `create_dir_all` above
-            // creates root-owned at the process umask by default - a
-            // folder that's supposed to read as a real user-created one
-            // needs the same ownership/mode correction the leaf file
-            // already gets below, or it stands out as root:root 0755
-            // sitting inside the target user's own home directory.
-            // 0755 (owner rwx, group/other rx) matches how a real
-            // directory the user created themselves would sit.
-            if let Ok(meta) = std::fs::symlink_metadata(parent) {
-                if meta.file_type().is_symlink() {
-                    // A real red-team-confirmed local-privesc primitive,
-                    // not a hypothetical: this parent folder sits inside
-                    // the target user's own writable $HOME, so that same
-                    // user (or malware running as them) can delete it and
-                    // replace it with a symlink to anything - e.g.
-                    // `/etc/cron.d` - before the daemon's next restart.
-                    // `set_permissions`/`chown` below both follow
-                    // symlinks with no `O_NOFOLLOW` equivalent used here,
-                    // so proceeding would have handed root-applied
-                    // `chmod 0755`+`chown(target_uid)` to whatever the
-                    // attacker's symlink points at, same class of bug the
-                    // leaf-file check a few lines down already guards
-                    // against - refusing here closes it for the parent
-                    // directory too instead of only the leaf file.
-                    warn!(path = %parent.display(), "honeypot parent directory is a symlink, refusing to provision through it");
-                    continue;
-                }
-                if meta.uid() != target_uid || meta.gid() != target_gid || meta.mode() & 0o777 != 0o755 {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
-                        .with_context(|| format!("setting permissions on {}", parent.display()))?;
-                    nix::unistd::chown(parent, Some(nix::unistd::Uid::from_raw(target_uid)), Some(nix::unistd::Gid::from_raw(target_gid)))
-                        .with_context(|| format!("chowning honeypot dir {}", parent.display()))?;
-                }
+        match provision_one(p, target_uid, target_gid) {
+            Ok(Some(canon)) => {
+                set.insert(canon);
             }
+            Ok(None) => {}
+            Err(e) => return Err(e),
         }
-        // symlink_metadata (does not follow the final component) rather
-        // than Path::exists()/fs::write's own O_CREAT, which would both
-        // follow a symlink planted at `p` and write the fixed canary
-        // content through it to whatever it points at.
-        match std::fs::symlink_metadata(p) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                warn!(path = %p.display(), "honeypot path is a symlink, refusing to provision through it");
-            }
-            Ok(meta) => {
-                // Already exists (a previous run already provisioned it,
-                // or - on an upgrade from before the ownership fix - it
-                // exists but is still root-owned). Re-apply ownership/
-                // mode unconditionally rather than only on first
-                // creation, so an upgrade actually corrects a stale
-                // root-owned honeypot left over from before this fix
-                // instead of silently leaving it broken forever.
-                if meta.uid() != target_uid || meta.gid() != target_gid || meta.mode() & 0o777 != 0o644 {
-                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).with_context(|| format!("setting permissions on {}", p.display()))?;
-                    nix::unistd::chown(p, Some(nix::unistd::Uid::from_raw(target_uid)), Some(nix::unistd::Gid::from_raw(target_gid)))
-                        .with_context(|| format!("chowning honeypot {}", p.display()))?;
-                    info!(path = %p.display(), "corrected ownership/permissions on existing honeypot file");
-                }
-            }
-            Err(_) => {
-                // Picks bank-statement content for the standalone
-                // `$HOME`-root honeypot (`home_honeypot_path`, leaf
-                // filename drawn from `HOME_HONEYPOT_FILENAMES`) and the
-                // password-export content for every per-watch-dir one
-                // (`honeypot_path`, leaf filename drawn from
-                // `HONEYPOT_FILENAMES`) - matches each honeypot's content
-                // to its filename/framing so the two stay thematically
-                // consistent rather than a "Banque"-themed folder
-                // containing a file named like a password export. Keyed
-                // on membership in `HOME_HONEYPOT_FILENAMES` (a small
-                // fixed pool now, not one fixed literal) rather than the
-                // parent folder name, for the same reason as before: the
-                // parent folder name is drawn from its own seeded word
-                // pool with no fixed public prefix to key off of. A path
-                // supplied via `RansomwareConfig::honeypots` (bypassing
-                // both generator functions entirely) whose filename
-                // matches neither pool falls back to the generic
-                // password-export content, same default as before this
-                // change.
-                let content = p.file_name().and_then(|n| n.to_str()).filter(|n| HOME_HONEYPOT_FILENAMES.contains(n)).map_or(CANARY_CONTENT, |_| BANK_CANARY_CONTENT);
-                std::fs::write(p, content).with_context(|| format!("writing honeypot file {}", p.display()))?;
-                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).with_context(|| format!("setting permissions on {}", p.display()))?;
-                nix::unistd::chown(p, Some(nix::unistd::Uid::from_raw(target_uid)), Some(nix::unistd::Gid::from_raw(target_gid)))
-                    .with_context(|| format!("chowning honeypot {}", p.display()))?;
-                info!(path = %p.display(), "provisioned honeypot file");
-            }
-        }
-        let canon = p.canonicalize().with_context(|| format!("canonicalizing honeypot path {}", p.display()))?;
-        set.insert(canon);
     }
     Ok(set)
 }
 
-pub fn is_honeypot(honeypots: &HashSet<PathBuf>, path: &Path) -> bool {
-    match path.canonicalize() {
-        Ok(canon) => honeypots.contains(&canon),
-        Err(_) => honeypots.contains(path),
+const DIR_FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+
+/// Ensures `fd` (just opened without following symlinks) is owned by the
+/// target user with exactly `mode`, through the descriptor only.
+fn enforce_owner_and_mode(fd: std::os::fd::BorrowedFd<'_>, what: &Path, target_uid: u32, target_gid: u32, mode: u32) -> Result<()> {
+    let st = nix::sys::stat::fstat(fd).with_context(|| format!("fstat {}", what.display()))?;
+    if st.st_uid != target_uid || st.st_gid != target_gid {
+        nix::unistd::fchown(fd, Some(nix::unistd::Uid::from_raw(target_uid)), Some(nix::unistd::Gid::from_raw(target_gid)))
+            .with_context(|| format!("chowning {}", what.display()))?;
     }
+    if st.st_mode & 0o7777 != mode {
+        nix::sys::stat::fchmod(fd, Mode::from_bits_truncate(mode)).with_context(|| format!("setting permissions on {}", what.display()))?;
+    }
+    Ok(())
+}
+
+/// Provisions one decoy. Runs as root inside directories the target user
+/// owns, so - after a review found the old version checked for symlinks
+/// with `symlink_metadata` and then called `fs::write`/`chmod`/`chown` *by
+/// path* (each of which follows a symlink swapped in between; with the
+/// final `chown` to the user, that was a straight path to owning
+/// `/etc/shadow`) - every step here goes through descriptors:
+///
+/// 1. The directory that will hold the decoy's folder is opened from its
+///    canonical path and must be owned by the target user: a user-chosen
+///    redirect (e.g. `~/Documents` symlinked to `/etc`) must never make
+///    root create a user-owned directory in a system location.
+/// 2. The decoy folder is created/opened with `mkdirat`/`openat`
+///    (`O_NOFOLLOW`) relative to that verified descriptor, then
+///    `fchown`/`fchmod`ed through its own descriptor.
+/// 3. The decoy file is opened `O_NOFOLLOW|O_NONBLOCK` (a planted symlink
+///    is refused with `ELOOP`, a planted FIFO can't block us), or created
+///    `O_CREAT|O_EXCL|O_NOFOLLOW`, and fixed up through its descriptor.
+///
+/// Returns the decoy's canonical path, or `None` when it was skipped (with
+/// a warning) because something in the way looked hostile.
+fn provision_one(p: &Path, target_uid: u32, target_gid: u32) -> Result<Option<PathBuf>> {
+    let (Some(folder), Some(file_name)) = (p.parent(), p.file_name()) else { return Ok(None) };
+    let (Some(container), Some(folder_name)) = (folder.parent(), folder.file_name()) else { return Ok(None) };
+
+    let container_canon = container.canonicalize().with_context(|| format!("resolving {}", container.display()))?;
+    let container_fd = match warden_common::safe_fs::open_dir_nofollow(&container_canon, None) {
+        Ok(fd) => fd,
+        Err(e) => {
+            warn!(path = %container_canon.display(), error = %e, "cannot open the directory that should hold a honeypot without following symlinks, skipping it");
+            return Ok(None);
+        }
+    };
+    let container_owner = nix::sys::stat::fstat(container_fd.as_fd()).map(|st| st.st_uid).unwrap_or(u32::MAX);
+    if container_owner != target_uid {
+        warn!(path = %container_canon.display(), owner = container_owner, "honeypot location is not owned by the protected user, refusing to provision a decoy there");
+        return Ok(None);
+    }
+
+    match mkdirat(container_fd.as_fd(), folder_name, Mode::from_bits_truncate(0o755)) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(e) => return Err(anyhow::anyhow!("creating honeypot dir {}: {e}", folder.display())),
+    }
+    let folder_fd = match openat(container_fd.as_fd(), folder_name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ELOOP) | Err(nix::errno::Errno::ENOTDIR) => {
+            warn!(path = %folder.display(), "honeypot parent directory is a symlink (or not a directory), refusing to provision through it");
+            return Ok(None);
+        }
+        Err(e) => return Err(anyhow::anyhow!("opening honeypot dir {}: {e}", folder.display())),
+    };
+    enforce_owner_and_mode(folder_fd.as_fd(), folder, target_uid, target_gid, 0o755)?;
+
+    let existing = openat(folder_fd.as_fd(), file_name, OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC, Mode::empty());
+    match existing {
+        Ok(fd) => {
+            let st = nix::sys::stat::fstat(fd.as_fd()).with_context(|| format!("fstat {}", p.display()))?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                warn!(path = %p.display(), "honeypot path exists but is not a regular file, skipping it");
+                return Ok(None);
+            }
+            if st.st_uid != target_uid || st.st_gid != target_gid || st.st_mode & 0o7777 != 0o644 {
+                enforce_owner_and_mode(fd.as_fd(), p, target_uid, target_gid, 0o644)?;
+                info!(path = %p.display(), "corrected ownership/permissions on existing honeypot file");
+            }
+        }
+        Err(nix::errno::Errno::ELOOP) => {
+            warn!(path = %p.display(), "honeypot path is a symlink, refusing to provision through it");
+            return Ok(None);
+        }
+        Err(nix::errno::Errno::ENOENT) => {
+            let content = file_name.to_str().filter(|n| HOME_HONEYPOT_FILENAMES.contains(n)).map_or(CANARY_CONTENT, |_| BANK_CANARY_CONTENT);
+            let fd = openat(
+                folder_fd.as_fd(),
+                file_name,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o644),
+            )
+            .map_err(|e| anyhow::anyhow!("creating honeypot file {}: {e}", p.display()))?;
+            let mut f = std::fs::File::from(fd);
+            std::io::Write::write_all(&mut f, content).with_context(|| format!("writing honeypot file {}", p.display()))?;
+            enforce_owner_and_mode(f.as_fd(), p, target_uid, target_gid, 0o644)?;
+            info!(path = %p.display(), "provisioned honeypot file");
+        }
+        Err(e) => return Err(anyhow::anyhow!("opening honeypot file {}: {e}", p.display())),
+    }
+
+    Ok(Some(container_canon.join(folder_name).join(file_name)))
+}
+
+
+pub fn is_honeypot(honeypots: &HashSet<PathBuf>, path: &Path) -> bool {
+    // `path` comes from `readlink(/proc/self/fd/N)`, which the kernel
+    // already returns fully resolved - no per-event `canonicalize()`
+    // (several syscalls per path component) is needed.
+    honeypots.contains(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     fn scratch_dir(suffix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("warden-honeypot-test-{suffix}-{}", std::process::id()));
@@ -471,6 +498,29 @@ mod tests {
         std::fs::remove_dir_all(&scratch).ok();
     }
 
+    /// Regression test for S2: a symlink planted where the decoy FILE
+    /// will go must never be written through or chowned.
+    #[test]
+    fn refuses_a_symlink_planted_at_the_decoy_file_path() {
+        let scratch = scratch_dir("symlinked-file");
+        let victim = scratch.join("victim_owned_by_someone_else");
+        std::fs::write(&victim, b"original content").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let folder = scratch.join("Private_Vault");
+        std::fs::create_dir_all(&folder).unwrap();
+        let honeypot_file = folder.join("credentials.csv");
+        std::os::unix::fs::symlink(&victim, &honeypot_file).unwrap();
+
+        let my_uid = nix::unistd::getuid().as_raw();
+        let my_gid = nix::unistd::getgid().as_raw();
+        let result = provision(std::slice::from_ref(&honeypot_file), my_uid, my_gid).unwrap();
+
+        assert!(result.is_empty(), "a decoy behind a symlink must not be tracked");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original content", "the symlink target must never be written");
+        assert_eq!(std::fs::metadata(&victim).unwrap().mode() & 0o777, 0o600, "the symlink target's mode must be untouched");
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
     #[test]
     fn provisions_normally_when_parent_is_a_real_directory() {
         let scratch = scratch_dir("normal-parent");
@@ -482,6 +532,9 @@ mod tests {
 
         assert!(result.contains(&honeypot_file.canonicalize().unwrap()));
         assert!(honeypot_file.exists());
+        let m = std::fs::metadata(&honeypot_file).unwrap();
+        assert_eq!(m.mode() & 0o777, 0o644);
+        assert_eq!(m.uid(), my_uid);
 
         std::fs::remove_dir_all(&scratch).ok();
     }

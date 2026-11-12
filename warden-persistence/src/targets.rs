@@ -107,91 +107,117 @@ fn dropin_dir(label: &'static str, severity: Severity) -> Rule {
 }
 
 /// The default set of persistence-relevant locations to watch for
-/// `target_user`. Only directories that exist at startup are included -
-/// this module never creates one (unlike the ransomware module's watch
-/// dirs), since e.g. a missing `~/.ssh` is itself meaningful (no SSH access
-/// configured yet) and system directories like `/etc/cron.d` shouldn't be
-/// conjured into existence by an EDR. A directory that doesn't exist yet
-/// starts being watched only after a restart, not retroactively - a known
-/// gap, see PROGRESS.md.
+/// `target_user`. This module never creates any of them (unlike the
+/// ransomware module's watch dirs): a missing `~/.ssh` is itself
+/// meaningful, and system directories like `/etc/cron.d` shouldn't be
+/// conjured into existence by a security tool. Missing ones are instead
+/// kept pending by the watcher and picked up the moment they appear.
 pub fn default_dir_watches(home: &Path, target_user: &str) -> Vec<DirWatch> {
+    // Every candidate is returned whether or not it exists right now: the
+    // watcher keeps missing ones pending and starts watching each the
+    // moment it is created (a review found missing directories used to be
+    // dropped here for good - including `~/.config/autostart` and
+    // `~/.config/systemd/user`, absent on many fresh desktops).
     let mut watches = Vec::new();
     let mut push = |dir: PathBuf, rules: Vec<Rule>| {
-        if dir.is_dir() {
-            watches.push(DirWatch { dir, rules });
-        }
+        watches.push(DirWatch { dir, rules });
     };
 
-    // Shell startup files live directly in $HOME - watched by filename,
-    // not one watch per file, for the atomic-save reason above.
     push(
         home.to_path_buf(),
         vec![
             dotfile(".bashrc", "shell startup file", Severity::Medium),
             dotfile(".bash_profile", "shell startup file", Severity::Medium),
             dotfile(".bash_login", "shell startup file", Severity::Medium),
+            dotfile(".bash_logout", "shell logout file", Severity::Medium),
             dotfile(".profile", "shell startup file", Severity::Medium),
             dotfile(".zshrc", "shell startup file", Severity::Medium),
             dotfile(".zprofile", "shell startup file", Severity::Medium),
+            dotfile(".zshenv", "shell startup file (read by every zsh, even non-interactive)", Severity::Medium),
+            dotfile(".zlogin", "shell startup file", Severity::Medium),
+            dotfile(".xprofile", "graphical session startup file", Severity::Medium),
+            dotfile(".xsessionrc", "graphical session startup file", Severity::Medium),
+            dotfile(".xinitrc", "graphical session startup file", Severity::Medium),
+            dotfile(".pam_environment", "login environment (can inject LD_PRELOAD)", Severity::High),
         ],
     );
-
-    push(home.join(".ssh"), vec![dotfile("authorized_keys", "SSH authorized key list", Severity::High)]);
-
-    push(home.join(".config/fish"), vec![dotfile("config.fish", "shell startup file", Severity::Medium)]);
-
-    push(home.join(".config/autostart"), vec![unit_suffix(".desktop", "XDG autostart entry", Severity::Medium)]);
 
     push(
-        home.join(".config/systemd/user"),
+        home.join(".ssh"),
         vec![
-            unit_suffix(".service", "user systemd unit", Severity::Medium),
-            unit_suffix(".timer", "user systemd timer", Severity::Medium),
-            dropin_dir("user systemd drop-in override directory", Severity::High),
+            dotfile("authorized_keys", "SSH authorized key list", Severity::High),
+            dotfile("authorized_keys2", "SSH authorized key list", Severity::High),
+            dotfile("rc", "SSH per-login command file", Severity::High),
         ],
     );
 
-    // System-wide. /etc itself is watched only for these two specific
-    // top-level files - inotify on a directory isn't recursive, so this
-    // doesn't pick up the (much noisier) contents of /etc's subdirectories.
+    push(home.join(".config/fish"), vec![dotfile("config.fish", "shell startup file", Severity::Medium)]);
+    push(home.join(".config/autostart"), vec![unit_suffix(".desktop", "XDG autostart entry", Severity::Medium)]);
+    push(home.join(".config/environment.d"), vec![unit_suffix(".conf", "user session environment (can inject LD_PRELOAD)", Severity::High)]);
+
+    for user_units in [home.join(".config/systemd/user"), home.join(".local/share/systemd/user")] {
+        push(
+            user_units,
+            vec![
+                unit_suffix(".service", "user systemd unit", Severity::Medium),
+                unit_suffix(".timer", "user systemd timer", Severity::Medium),
+                unit_suffix(".path", "user systemd path unit", Severity::Medium),
+                unit_suffix(".socket", "user systemd socket unit", Severity::Medium),
+                dropin_dir("user systemd drop-in override directory", Severity::High),
+            ],
+        );
+    }
+
     push(
         PathBuf::from("/etc"),
         vec![
             dotfile("crontab", "system crontab", Severity::Medium),
+            dotfile("anacrontab", "anacron table", Severity::Medium),
             dotfile("ld.so.preload", "dynamic linker preload list", Severity::High),
-            // The canonical sudo policy file. Even in Enforce mode this is
-            // still Dotfile, not UnitDir: a malformed/reverted sudoers file
-            // can lock every admin out of sudo on the box, a worse outcome
-            // than leaving a privesc grant in place for a human to review.
+            dotfile("ld.so.conf", "dynamic linker search path", Severity::High),
             dotfile("sudoers", "sudo privilege policy", Severity::Critical),
+            dotfile("rc.local", "boot-time script run as root", Severity::High),
+            dotfile("environment", "system-wide login environment", Severity::High),
         ],
     );
 
     push(PathBuf::from("/etc/cron.d"), vec![unit_any("cron job", Severity::Medium)]);
-    // Each file here is a self-contained sudo privilege grant - same
-    // reasoning as cron.d, a new one appearing is safe to quarantine
-    // outright in Enforce mode.
+    for period in ["hourly", "daily", "weekly", "monthly"] {
+        push(PathBuf::from(format!("/etc/cron.{period}")), vec![unit_any("periodic cron script", Severity::Medium)]);
+    }
     push(PathBuf::from("/etc/sudoers.d"), vec![unit_any("sudoers.d privilege grant", Severity::Critical)]);
     push(PathBuf::from("/etc/profile.d"), vec![unit_suffix(".sh", "shell profile script", Severity::Medium)]);
     push(PathBuf::from("/etc/xdg/autostart"), vec![unit_suffix(".desktop", "XDG autostart entry (system-wide)", Severity::Medium)]);
-    push(
-        PathBuf::from("/etc/systemd/system"),
-        vec![
-            unit_suffix(".service", "system systemd unit", Severity::Medium),
-            unit_suffix(".timer", "system systemd timer", Severity::Medium),
-            dropin_dir("system systemd drop-in override directory", Severity::High),
-        ],
-    );
+    push(PathBuf::from("/etc/ld.so.conf.d"), vec![unit_suffix(".conf", "dynamic linker search path", Severity::High)]);
+    push(PathBuf::from("/etc/udev/rules.d"), vec![unit_suffix(".rules", "udev rule (RUN+= executes as root)", Severity::High)]);
+    push(PathBuf::from("/etc/update-motd.d"), vec![unit_any("MOTD script (runs as root at every login)", Severity::Medium)]);
+    push(PathBuf::from("/etc/apt/apt.conf.d"), vec![unit_any("APT configuration (hooks run as root)", Severity::Medium)]);
+    for system_units in [PathBuf::from("/etc/systemd/system"), PathBuf::from("/etc/systemd/user")] {
+        push(
+            system_units,
+            vec![
+                unit_suffix(".service", "system systemd unit", Severity::Medium),
+                unit_suffix(".timer", "system systemd timer", Severity::Medium),
+                unit_suffix(".path", "system systemd path unit", Severity::Medium),
+                unit_suffix(".socket", "system systemd socket unit", Severity::Medium),
+                dropin_dir("system systemd drop-in override directory", Severity::High),
+            ],
+        );
+    }
 
-    // Per-user crontab spool: Debian/Ubuntu keep it under
-    // /var/spool/cron/crontabs/<user>, RHEL-family and Arch under
-    // /var/spool/cron/<user> directly. At most one of these two parent
-    // directories exists on a given distro.
-    push(
-        PathBuf::from("/var/spool/cron/crontabs"),
-        vec![unit_exact(target_user.to_string(), "user crontab", Severity::Medium)],
-    );
+    push(PathBuf::from("/var/spool/cron/crontabs"), vec![unit_exact(target_user.to_string(), "user crontab", Severity::Medium)]);
     push(PathBuf::from("/var/spool/cron"), vec![unit_exact(target_user.to_string(), "user crontab", Severity::Medium)]);
 
     watches
+}
+
+/// Rule for the *contents* of a systemd `*.d` drop-in directory. Report-
+/// only (`Dotfile` kind): `systemctl edit` writes exactly these, and
+/// silently deleting an administrator's override is worse than flagging it.
+pub fn dropin_conf_rule() -> Rule {
+    Rule { filter: NameFilter::Suffix(".conf"), label: "systemd drop-in override", kind: TargetKind::Dotfile, base_severity: Severity::High }
+}
+
+pub fn is_dropin_contents_watch(dw: &DirWatch) -> bool {
+    dw.dir.extension() == Some(std::ffi::OsStr::new("d")) && dw.rules.len() == 1 && dw.rules[0].label == "systemd drop-in override"
 }

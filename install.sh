@@ -395,7 +395,14 @@ log "target user: $TARGET_USER"
 
 if systemctl list-unit-files warden.service >/dev/null 2>&1; then
     log "stopping existing Warden services before upgrading"
-    systemctl stop warden.service warden-exec.service warden-network.service 2>/dev/null || true
+    # One unit per call: a single `systemctl stop a b c` is refused as a
+    # whole when one unit isn't installed (no eBPF units on this machine),
+    # which left the old daemon running through the upgrade - still
+    # watching (and quarantining) the very files being replaced, and never
+    # restarted by `enable --now` afterwards since it was already active.
+    for unit in warden.service warden-exec.service warden-network.service; do
+        systemctl stop "$unit" 2>/dev/null || true
+    done
 fi
 
 # ---------------------------------------------------------------------------
@@ -553,6 +560,14 @@ chmod 700 "$STATE_DIR/quarantine"
 log "installing systemd units"
 install -m 644 -o root -g root "$REPO_DIR/systemd/warden.service" "$SYSTEMD_DIR/warden.service"
 
+# Dedicated polkit action for the GUI's `pkexec warden ...` calls, so the
+# authentication prompt says what is being approved (see the file's own
+# comment). Harmless if polkit isn't installed - pkexec then doesn't work
+# at all, which the dependency step above already warns about.
+if [ -d /usr/share/polkit-1/actions ]; then
+    install -m 644 -o root -g root "$REPO_DIR/polkit/org.warden.manage.policy" /usr/share/polkit-1/actions/org.warden.manage.policy
+fi
+
 # warden.service ships with ProtectSystem=strict (the whole filesystem
 # read-only except /dev, /proc, /sys, and RuntimeDirectory=warden) - see
 # that file's own comment for why. Everything else Warden actually
@@ -581,7 +596,9 @@ mkdir -p "$SYSTEMD_DIR/warden.service.d"
         "$TARGET_HOME" \
         /tmp /var/tmp /dev/shm \
         /usr/bin /usr/sbin /bin /sbin /usr/local/bin /usr/local/sbin \
-        /etc/cron.d /etc/sudoers.d /etc/systemd/system /etc/xdg/autostart /etc/profile.d /var/spool/cron
+        /etc/cron.d /etc/sudoers.d /etc/systemd/system /etc/xdg/autostart /etc/profile.d /var/spool/cron \
+        /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly \
+        /etc/systemd/user /etc/ld.so.conf.d /etc/udev/rules.d /etc/update-motd.d /etc/apt/apt.conf.d
     do
         echo "ReadWritePaths=-$path"
     done

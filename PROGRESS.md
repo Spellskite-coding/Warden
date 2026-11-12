@@ -1939,3 +1939,278 @@ Files modified in this session:
 `warden-notify-helper/src/main.rs`, `warden-notify-helper/Cargo.toml`,
 `warden-common/src/notify.rs`, `warden-common/Cargo.toml`,
 `warden-gui/src/ui.rs`.
+
+## Security/robustness/efficiency review + new `warden-infostealer` module (Nov 12)
+
+Full code review of every crate, then fixes, then a new module. Context:
+Warden is uninstalled from the host for this work. All testing ran in
+Docker (no host bind mount in any container that runs the daemon,
+`--network none`, `--cap-drop ALL` plus only `SYS_ADMIN KILL CHOWN FOWNER
+DAC_OVERRIDE SETUID SETGID`, `no-new-privileges`, memory/pids limits,
+never `--privileged`, no `SYS_PTRACE`) and on an isolated Kali VM with
+its own kernel, for the eBPF and full-privilege checks. No network use
+from the VM, and nothing downloaded: builds use `--offline` against the
+cached registry volume.
+
+### Findings and what was done
+
+| # | Finding | Status |
+|---|---------|--------|
+| S1 | `restore` (root via pkexec) applied mode/owner **by path** after the move into a user-writable dir, and its cross-device fallback `fs::copy` followed a dangling symlink at the destination, giving a root `chown`/write primitive | Fixed: dirfd walk with `O_NOFOLLOW` on every component, `fchown`/`fchmod` on the file while still in the root-only quarantine dir, `renameat2(NOREPLACE)`, `O_EXCL` copy fallback. Verified live (symlinked parent refused). |
+| S2 | Honeypot provisioning: `symlink_metadata`, then `fs::write`/`chmod`/`chown` by path in the user's tree (root chown of an arbitrary file) | Fixed: `mkdirat`/`openat` (`O_NOFOLLOW`/`O_EXCL`) and `fchown`/`fchmod`; refuses a location not owned by the target user. Unit-tested. |
+| S3 | Persistence `read_to_string`: blocks forever on a FIFO (wedges the module, and the daemon's readiness at startup), follows symlinks (root-only file content leaked into history), no size cap | Fixed: `O_NOFOLLOW\|O_NONBLOCK`, regular files only, 1 MiB cap; non-regular files reported. Verified live. |
+| S4 | Live YARA `read_to_end` with no cap: a multi-GB file OOM-kills the whole daemon | Fixed: 64 MiB cap + yara-x scan timeout. Verified live (300 MB file: RSS unchanged). |
+| S5 | Control socket: unlimited connections, no idle timeout. A same-uid fd exhaustion breaks fanotify reads, then module exit, then systemd start limit, and protection is down | Fixed: permit taken *before* `accept` (8 max), 10s idle timeout, `SO_PEERCRED` check, `History` limit capped, `LimitNOFILE=65536`. Verified live (300 connections: +8 fds). |
+| S6 | A `SIGSTOP`ped notify helper (runs as the user) blocked the dispatcher on a full pipe: history stopped and the unbounded queue grew | Fixed: history and notifications on separate tasks, bounded notification queue, 3s helper write timeout (helper killed and respawned), rate limit 5 popups/min + one summary popup, absolute helper path. Verified live (40 detections recorded while stopped). |
+| S7 | `StartScan`: TOCTOU on the path check (scan used the client's string; `read_dir` follows a symlink swapped in later) | Fixed at the root: the scan runs on a dedicated thread with the **user's** filesystem credentials (`setgroups`/`setfsgid`/`setfsuid`, all per-thread), so it can only ever read what the user can. Matches are recorded by a separate root thread (found by the e2e test: the first version couldn't write history any more). Verified live. The "stack overflow on a deep tree" part did **not** reproduce: absolute paths cap the depth around PATH_MAX/2. The walk is iterative and mount-bounded anyway. |
+| S8 | Privesc single global 100k-file cap: filling `/tmp` blinded every later root | Fixed with E1 (per-root cap, system dirs first, no mount crossing, event-driven primary detection). |
+| S9 | Exec module judged the raw `execve` filename: `cd /tmp && ./payload` and memfd `fexecve` (the canonical fileless technique) were invisible. `contains("/tmp/")` also flagged `~/project/tmp/...` | Fixed: judged on `/proc/<pid>/exe`; memfd and self-deleting binaries flagged; prefix matching. runc's memfd re-exec is allowed only under a container-runtime parent in a system location. Verified on the VM (eBPF). |
+| S10 | Rename-after-close evasion: quarantine looked at the event-time path | Fixed: re-resolve via `/proc/self/fd/N` and check the inode before quarantining. Verified live (15 MB payload renamed right after write is quarantined under its new name). |
+| S11 | Persistence dropped targets missing at startup (`~/.config/autostart`!), ignored the contents of existing drop-in dirs and `IN_Q_OVERFLOW` | Fixed: pending targets watched through their nearest existing ancestor, drop-in contents watched, overflow triggers a full rescan, deleted/recreated dirs re-armed. ~20 high-value persistence locations added. Verified live. |
+| S12 | Watchdog ping came from an independent task: a wedged module never triggered a restart | Fixed: per-module heartbeats, loops wait with `poll()` + timeout, ping withheld when any module is stale > 120s. |
+| S13 | Quarantine copy fallback opened the original by path (follows a swapped-in symlink); FIFOs blocked | Fixed: one `O_NOFOLLOW\|O_NONBLOCK` fd, regular files only, original unlinked only if still the same inode; SHA-256 + size in the manifest; 4 GiB quota (past it: neutralized in place, `fchmod 000`). |
+| S14 | Non-atomic writes of `exceptions.toml`/`config.toml`; `--set-mode --config <any file>` via pkexec | Fixed: atomic temp + fsync + rename; `--config` override refused under pkexec. |
+| S15 | `is_exempt_pid` hashed the file at the path, not the image actually executing | Fixed: hashes `/proc/<pid>/exe` opened as a file. |
+| S16 | Generic pkexec prompt | Fixed: dedicated polkit action `org.warden.manage` (`auth_admin`, never `_keep`), installed/removed by the scripts. |
+| E1 | Privesc walked all of `$HOME` every 2s | Replaced: inotify `IN_ATTRIB` on the (flat) system bin dirs + fanotify `FAN_CLOSE_WRITE` with delayed re-checks on scratch/home + 60s bounded safety sweep. `FAN_ATTRIB` (FID mode) was rejected: it needs `open_by_handle_at`/`CAP_DAC_READ_SEARCH`. Monitor-mode privesc findings are now reported once instead of on every tick. |
+| E2 | `is_exempt` re-parsed the TOML and re-hashed the file on every call | Cached (list keyed on the file's content key; hashes on inode/size/mtime/ctime). |
+| E3/E4/E5 | `/proc` scan per event; kernel-side ignore marks; synchronous mass quarantine | E4 not done: ignore marks don't apply to subtrees, so there is no reliable gain, and filtering already costs one `readlink`. E5: the kill already happens before the quarantine, and the heartbeat budget covers long quarantines. |
+| **R1 (new)** | Ransomware encrypting **one short-lived child per file** (a shell loop over `openssl enc`): only the already-dead trigger PID was killed and the script kept encrypting. Counters weren't reset either, so every further file raised another alert | Fixed: writer `(ppid, pgid)` captured as soon as an event batch arrives; on a burst, the job driver is stopped (shared rule `process::is_killable_job_driver`: script interpreters or user-writable/deleted/memfd binaries only; never root, an interactive terminal shell or an installed application). Counters reset after each burst. Verified live, 3 runs out of 3. |
+
+### New module: `warden-infostealer`
+
+See the README for the full catalog. Design choices: inode marks
+(`FAN_OPEN|FAN_EVENT_ON_CHILD`) on the specific store directories only, not
+a filesystem-wide mark, so the kernel queues almost nothing. Directories
+are re-enumerated every 60s for new profiles and KeePass databases.
+Notification-only (no `FAN_OPEN_PERM`: a wedged daemon must never freeze
+every browser). Distinct-*store* counting per process group (catches a
+script spawning one `cat` per file) and globally (catches `setsid` per
+read). The per-store allowlist matches the executable name *and* a
+root-owned location. Interpreters are never trusted. Decoy wallets are
+planted only where no real wallet application exists, are recorded in
+`/var/lib/warden/infostealer_decoys.json` and are removed precisely by
+`uninstall.sh`. A YARA rule matches credential-path sets plus an
+exfiltration endpoint; the endpoints are written in hex so Warden's own
+binary never matches it.
+
+### Results
+
+- Unit tests: 76 → 118 (main workspace) + 18 (eBPF workspace). Clippy
+  `-D warnings` is clean on both workspaces.
+- `cargo audit`: no vulnerabilities in either lockfile, except the already
+  documented RUSTSEC-2026-0222. Informational: `bincode` is unmaintained
+  (transitive, pre-existing). The advisory DB was last refreshed
+  2026-08-24, because it can't be updated offline.
+- Docker e2e (`docker/scenarios/run.sh`): 42 passed, 0 failed, 1 skip
+  (needs `SYS_PTRACE`), 3 runs out of 3.
+- Kali VM (`vm-run-all.sh`, real root): 42/42, 0 skip, plus eBPF exec 7/7.
+  Nothing outside the test set was quarantined, and the VM was left clean.
+
+### Known limits / to validate in pre-prod
+
+- A trusted program that exits within microseconds of opening a store
+  can't be identified (`/proc` is already gone), so it is counted as
+  untrusted. That only matters if it pushes one job to 3 distinct stores.
+- Bulk readers (backup tools, `grep -r ~`) look like stealers by design.
+  Add a hash-anchored exception for a backup tool.
+- `install.sh` was only checked statically (`bash -n` + shellcheck), because
+  it installs packages, which requires the network. During pre-prod,
+  confirm the new `ReadWritePaths` (quarantine in the new persistence
+  dirs), the polkit prompt and the decoy cleanup on uninstall.
+- The GUI needed no change: it lists `StatusInfo.modules` dynamically.
+
+## Pre-production feedback round (Nov 12, later)
+
+Found while the user installed the build on their host, then fixed and
+re-validated on the isolated Kali VM. Warden was uninstalled from the host
+again for this; no network was used from the VM.
+
+- **Warden detected itself.** The built-in YARA rule source was compiled
+  into the binary verbatim (`include_str!`), so the `warden` binary
+  literally contained `socket.socket`, `dup2`, `pty.spawn`, ...; the
+  persistence heuristics carried `nc -e`, `/dev/tcp/`, `base64 -d`, `| bash`
+  as string literals. Copying the binary into a watched directory (`/tmp`)
+  raised "reverse shell" detections. Building Warden inside a watched
+  directory (the project lives in `~/Bureau`, the user's XDG Desktop) would
+  have had the freshly built binaries quarantined in enforce mode. Fix: the
+  same thing commercial engines do. Signatures never appear in clear in the
+  binary: `warden-yara/build.rs` XOR-encodes `builtin.yar` and it is decoded
+  in memory at load time; the heuristics use `warden_common::hidden!`, a
+  compile-time XOR-encoded literal. Checked with `grep -c` on the release
+  binaries (0 plaintext occurrences of every pattern). Regression-tested by
+  a unit test that scans the shipped binaries with the built-in rules
+  (`WARDEN_SELF_SCAN`) and an end-to-end scenario that copies them into
+  watched directories.
+- **`warden --set-mode` didn't take effect without the eBPF units.** One
+  `systemctl restart warden.service warden-exec.service warden-network.service`
+  is all-or-nothing: with `warden-exec.service` not installed, systemd
+  refused the whole job, and the daemon kept running in the old mode while
+  `config.toml` said otherwise. Fix: restart `warden.service` on its own,
+  then `try-restart` each optional unit only if it is installed.
+- **`uninstall.sh` aborted halfway (bug introduced earlier this day with the
+  decoy cleanup).** Under `set -euo pipefail`, the last `rmdir` of the decoy
+  loop legitimately fails when a parent directory isn't empty. That killed
+  the script after the services were stopped, but before the units and
+  binaries were removed. Fix: every step of that loop tolerates "nothing to
+  do". The leftover decoys on the user's host were verified (decoy content)
+  and removed by hand. The user still needs to re-run
+  `sudo ./uninstall.sh` to remove the units and binaries left behind.
+  Regression-tested by running the real `uninstall.sh` in the systemd suite.
+
+New test suites in `docker/scenarios/`, all orchestrated on the VM by
+`vm-run-all.sh`: unit tests (test executables built offline on the host,
+executed on the VM), `run-regression.sh` (every earlier audit PoC replayed
+against the live daemon), `run-efficacy.sh` (measured damage before an
+attack is stopped, known evasion techniques, false positives on ordinary
+workloads) and `run-systemd.sh` (real systemd unit + the drop-in generated
+by the block copied out of `install.sh`, set-mode, quarantine in every
+sandboxed directory and of a setuid file under `RestrictSUIDSGID`, then the
+real `uninstall.sh`).
+
+### Found by the new efficacy and systemd suites, fixed, re-validated
+
+- **`uninstall.sh` never stopped the daemon on a machine without the eBPF
+  units**: `systemctl stop warden warden-exec warden-network` is
+  all-or-nothing, the same class as the `--set-mode` bug. The daemon kept
+  running while its unit and binaries were deleted. The same pattern in
+  `install.sh` meant an upgrade on such a machine kept the old daemon in
+  memory (`enable --now` doesn't restart an active service). Fix: one
+  unit per `systemctl` call in both scripts.
+- **Intermittent encryption bypassed the ransomware module completely**:
+  encrypting every other 1 KiB block (BlackCat/Play style) left each
+  sampled chunk half plaintext and under the entropy threshold. Measured:
+  200 files out of 200 destroyed, no detection. Fix: in addition to
+  whole-chunk entropy, the share of 256-byte sub-blocks that look random
+  (≥ 140 distinct byte values; random data averages ~162, text 30-60). A
+  rewrite with ≥ 25% such blocks counts as encrypted. ELF objects and `ar`
+  archives are excluded from this criterion, because compiling is not
+  encrypting. Re-measured: detected, 31 files out of 200 lost.
+- **Importing photos looked like an encryption burst**: 60 JPEGs copied
+  into `~/Pictures` crossed the container-format threshold. In enforce
+  mode the copy would have been killed and the photos quarantined. Fix: a
+  file that is *newly created* (statx birth time within 2× the burst
+  window) and *structurally complete* (JPEG EOI, PNG `IEND`, ZIP EOCD,
+  PDF `%%EOF`) is not counted. An in-place rewrite of existing files and a
+  bare forged magic number still count. Re-measured: 200 photos imported,
+  0 alerts; existing photos rewritten in place with the JPEG magic kept,
+  detected after 46 files out of 200. Known residual: an attacker who
+  writes *new* files that forge both a format's head and its tail, and
+  deletes the originals separately.
+
+### Final campaign on the Kali VM (all suites, release binaries)
+
+| Suite | Result |
+|---|---|
+| Unit tests (11 test executables, run on the VM) | 146 passed, 0 failed, including the self-scan of the 5 shipped binaries |
+| End-to-end (`run.sh`) | 42/42 |
+| Non-regression of every earlier audit PoC (`run-regression.sh`) | 19/19 |
+| eBPF exec (`run-exec.sh`) | 7/7 |
+| systemd service, set-mode, sandbox, real `uninstall.sh` (`run-systemd.sh`) | 29/29 |
+
+Efficacy (`run-efficacy.sh`, enforce mode, 200 victim files per attack):
+
+| Attack | Detected | Files lost before stop |
+|---|---|---|
+| fast single process, in place | yes | 20 |
+| one `openssl` process per file (shell loop) | yes | 14 |
+| first 4 KiB only (LockBit-style partial) | yes | 40 |
+| intermittent, every other 1 KiB block | yes | 31 |
+| existing photos rewritten, JPEG magic kept | yes | 46 |
+| slow, 1 file / 1.5 s | **no** | 20 (design limit: under 15 files / 10 s) |
+| infostealer, 10 secrets 0.2 s apart | stopped | 4 copied (alert at the 3rd distinct store) |
+
+False positives, 0 alerts each: `tar czf`, `gzip -k` of 30 files, a `git`
+commit of 200 files, importing 200 photos, unpacking 40 office documents,
+compiling a 60-file C project, copying one's own SSH key.
+
+The slow attack is a deliberate trade-off. A lower rate threshold or a
+long-window counter would catch it, at the price of false positives on
+ordinary bulk work (photo imports, archive extraction). It is left
+documented rather than tuned blind; revisit with real-world data from the
+pre-production run.
+
+## Infostealer module: from detection to prevention, keyring sensor (Nov 12, evening)
+
+Requested by the user: close the infostealer gaps listed in the assessment
+and improve the module. Coded in `~/Bureau/Warden`, tested on the Kali VM
+only (offline builds on the host, which no longer runs Warden). No network.
+
+**Prevention (fanotify permission events).** In enforce mode, with
+`infostealer.prevention = true` (default), the module uses a
+`FAN_CLASS_CONTENT` group:
+- `FAN_OPEN_PERM` is set on the individual credential files (and on whole
+  directories only where everything inside is secret: wallets, keyrings,
+  messenger session stores). It is never set on `$HOME` or a whole
+  browser profile, because every open in a permission-marked directory
+  waits for Warden's answer.
+- Directories keep a plain `FAN_OPEN` notification mark, so a file replaced
+  between two rescans is still seen.
+
+On the open that crosses the threshold, and on any decoy open, the
+decision thread freezes the job (`SIGSTOP` through a pidfd) *before*
+answering the kernel, then answers `FAN_DENY`. The opener gets `EPERM`
+and stops at once, without printing or reading anything. A separate
+responder thread kills and quarantines, so the kernel is never kept
+waiting on I/O. The job stays blocked for 120 s. Fail-safe: if the daemon
+dies, its group closes and the kernel allows every pending and future
+open (verified with SIGKILL). Without kernel support it falls back to
+detect-and-kill. Side benefit: because the opener is blocked while Warden
+decides, short-lived trusted programs are always identified (this closes
+the "exits within microseconds" limit noted earlier).
+
+**Keyring sensor.** On Linux, Chrome's "Safe Storage" key (which decrypts
+its passwords and cookies) is fetched over D-Bus from Secret Service or
+KWallet, without opening any file. `warden-notify-helper` (the only Warden
+process allowed on the user's session bus) now becomes a passive monitor
+(`BecomeMonitor`, listen-only) of Secret Service / KWallet method calls.
+It reports `SearchItems` for a Chromium-family `application`/os_crypt
+schema (browser key), `GetSecret(s)`, and KWallet `read*` with "<Browser>
+Safe Storage" keys. The report goes through a channel with a self-pipe to
+the infostealer thread, which treats it as untrusted input: it only
+considers PIDs owned by the protected user and re-reads the executable
+from `/proc`. A non-browser process asking for a browser key is an
+alert, plus kill and quarantine in enforce mode; a generic secret read by
+an untrusted process counts as one more store. The daemon now starts the
+helper eagerly and supervises it: a helper killed, stopped or silent for
+45 s (it sends a keep-alive every 15 s) is replaced. Limit: D-Bus cannot be
+blocked from here, only detected and answered.
+
+**ptrace hardening.** In enforce mode with `harden_ptrace = true` (default),
+`kernel.yama.ptrace_scope` is raised from 0 to 1 at startup and never
+lowered. This closes in-memory theft from the browser. In monitor mode it
+is only reported.
+
+**Coverage.** Added Flatpak/Snap browsers, FileZilla, Remmina, rclone,
+Bitwarden, Pidgin, Slack, Steam, PostgreSQL/MySQL client passwords,
+s3cmd, Vault and Terraform. The stealer YARA rule gained keyring-theft
+markers (`Safe Storage`, `os_crypt`, `secretstorage`, `secret-tool lookup`)
+and more exfiltration hosts, still hex-encoded so the rule file never
+matches itself.
+
+**Bugs found on the way, by the VM suites:**
+- Marking through `O_PATH` descriptors: `fanotify_mark` returns `EBADF`,
+  which silently left every store unwatched. Now done as parent dir + name
+  with `FAN_MARK_DONT_FOLLOW`, so a secret file is never opened to be marked.
+- The "stop the job driver" rule could target **another user's** process
+  (a process group can span an identity change). Now only processes owned
+  by the protected user are stopped, in this module and in the ransomware
+  module alike.
+- After an alert, the whole process group was blocked even when it wasn't
+  the stealer's own job. Now only when its leader is the job driver.
+- Test hygiene: enforce runs raised the VM's `ptrace_scope` and never put
+  it back. The orchestrator now restores the original value, and the VM
+  was reset to 0 by hand.
+
+**Final campaign on the Kali VM (release binaries, all suites):** unit tests
+153/153 (including the self-scan of the 5 shipped binaries), end-to-end
+42/42, non-regression 19/19, eBPF exec 7/7, infostealer prevention / keyring
+sensor / ptrace 24/24, systemd + `uninstall.sh` 29/29. The infostealer
+efficacy measure went from 4 secrets copied out of 10 (detect-and-kill) to
+3 files / 2 stores (the open of the 3rd store is refused). Ransomware
+figures are unchanged within run-to-run variance. One exception: the
+"existing photos rewritten with the JPEG magic kept" attack varies
+between 46 and 88 files lost across runs. It is detected every time, but
+its higher container-format threshold (45 files) plus event batching lets
+a very fast single process get further before the kill. The VM's
+`ptrace_scope` was restored to 0 and the VM left clean.

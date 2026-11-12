@@ -1,10 +1,8 @@
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tracing::warn;
 
 /// A single per-machine trust list, shared by every detection module:
@@ -63,16 +61,7 @@ struct ExceptionsFile {
 
 pub fn sha256_of_file(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf).with_context(|| format!("reading {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    crate::safe_fs::sha256_hex(&mut f).with_context(|| format!("reading {}", path.display()))
 }
 
 fn load() -> Result<ExceptionsFile> {
@@ -83,12 +72,22 @@ fn load() -> Result<ExceptionsFile> {
     }
 }
 
+/// Atomic replace (temp file + fsync + rename): a crash or full disk in
+/// the middle of a plain `fs::write` used to be able to leave a truncated
+/// file behind, which then failed to parse - and a file that fails to
+/// parse means every `is_exempt` call returns false (fail-closed, but it
+/// silently drops every exception the operator deliberately added).
+/// World-readable (0644) on purpose: the GUI lists exceptions by reading
+/// this file directly as the desktop user; it holds paths and hashes,
+/// nothing secret, and only root can write it.
 fn save(file: &ExceptionsFile) -> Result<()> {
     if let Some(parent) = Path::new(EXCEPTIONS_PATH).parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let data = toml::to_string_pretty(file).context("serializing exceptions")?;
-    fs::write(EXCEPTIONS_PATH, data).with_context(|| format!("writing {EXCEPTIONS_PATH}"))
+    crate::safe_fs::write_atomic(Path::new(EXCEPTIONS_PATH), data.as_bytes(), 0o644).with_context(|| format!("writing {EXCEPTIONS_PATH}"))?;
+    invalidate_cache();
+    Ok(())
 }
 
 pub fn list() -> Result<Vec<Exception>> {
@@ -126,20 +125,98 @@ pub fn remove(path: &Path) -> Result<()> {
     save(&file)
 }
 
-/// Whether `path` currently matches a configured exception. For a `File`
-/// exception, re-hashes the file fresh on every call rather than trusting
-/// a cached digest: replacing a legitimately-exempted binary (e.g. a
-/// supply-chain compromise, or malware naming itself the same thing at
-/// the same path) must invalidate the exception automatically, not leave
-/// a standing bypass tied only to a filename. A `File` entry whose path
-/// matches but whose hash doesn't is logged and treated as NOT matching
-/// that entry - but a `Directory` exception covering the same path (if
-/// one exists) can still apply, since it never carried a hash guarantee
-/// to begin with. Callers on a hot path (e.g.
-/// `warden_ransomware::trust::TrustStore`) are expected to add their own
-/// short-lived cache on top of this, not the other way around.
-pub fn is_exempt(path: &Path) -> bool {
-    let Ok(exceptions) = list() else { return false };
+/// Identity of a file's current content, cheap to obtain with one `fstat`:
+/// if any of these changed, the content may have changed and the cached
+/// hash is no longer trustworthy. `ctime` is the important one - it is
+/// updated by the kernel on every write, truncate, chmod or rename and
+/// can't be set back by userspace (unlike `mtime`, which `touch -d` can).
+type ContentKey = (u64, u64, u64, i64, i64, i64, i64);
+
+fn content_key(meta: &fs::Metadata) -> ContentKey {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+}
+
+/// Process-wide cache in front of `exceptions.toml` and of file hashes.
+/// `is_exempt` used to re-read and re-parse the TOML file AND re-hash the
+/// whole candidate file with SHA-256 on every single call - for a large
+/// binary on a hot path that is real CPU and I/O, and it scaled with the
+/// event rate an attacker controls. The list is reloaded only when the
+/// file's own content key changes; a file hash is reused only while the
+/// candidate's content key (inode, size, mtime, ctime) is unchanged.
+struct Cache {
+    list_key: Option<ContentKey>,
+    list: Vec<Exception>,
+    hashes: std::collections::HashMap<std::path::PathBuf, (ContentKey, String)>,
+}
+
+const HASH_CACHE_MAX_ENTRIES: usize = 1024;
+
+fn cache() -> &'static std::sync::Mutex<Cache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Cache { list_key: None, list: Vec::new(), hashes: std::collections::HashMap::new() }))
+}
+
+fn invalidate_cache() {
+    if let Ok(mut c) = cache().lock() {
+        c.list_key = None;
+        c.hashes.clear();
+    }
+}
+
+fn current_list() -> Vec<Exception> {
+    let key = fs::metadata(EXCEPTIONS_PATH).ok().map(|m| content_key(&m));
+    let mut c = match cache().lock() {
+        Ok(c) => c,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if key.is_some() && c.list_key == key {
+        return c.list.clone();
+    }
+    match load() {
+        Ok(f) => {
+            c.list = f.exceptions;
+            c.list_key = key;
+        }
+        Err(e) => {
+            // Fail closed: an unreadable/unparseable list exempts nothing.
+            warn!(error = %e, "could not load the exceptions list - treating it as empty");
+            c.list.clear();
+            c.list_key = None;
+        }
+    }
+    c.list.clone()
+}
+
+/// SHA-256 of an already-opened file, served from the cache when its
+/// content key is unchanged since it was last hashed.
+fn cached_hash(cache_path: &Path, file: &mut fs::File) -> Option<String> {
+    let key = content_key(&file.metadata().ok()?);
+    if let Ok(c) = cache().lock() {
+        if let Some((k, h)) = c.hashes.get(cache_path) {
+            if *k == key {
+                return Some(h.clone());
+            }
+        }
+    }
+    let hash = crate::safe_fs::sha256_hex(file).ok()?;
+    if let Ok(mut c) = cache().lock() {
+        if c.hashes.len() >= HASH_CACHE_MAX_ENTRIES {
+            c.hashes.clear();
+        }
+        c.hashes.insert(cache_path.to_path_buf(), (key, hash.clone()));
+    }
+    Some(hash)
+}
+
+/// Core matcher. `open_content` opens the bytes that must match a `File`
+/// exception's hash - the file at `path` for a plain path check, or the
+/// executing image itself (`/proc/<pid>/exe`) for a process check.
+fn matches_exception(path: &Path, open_content: impl Fn() -> std::io::Result<fs::File>) -> bool {
+    let exceptions = current_list();
+    if exceptions.is_empty() {
+        return false;
+    }
     let path_str = path.to_string_lossy();
 
     for entry in &exceptions {
@@ -148,10 +225,11 @@ pub fn is_exempt(path: &Path) -> bool {
                 if exempt_path.as_str() != path_str {
                     continue;
                 }
-                match sha256_of_file(path) {
-                    Ok(actual) if actual.eq_ignore_ascii_case(sha256) => return true,
-                    Ok(_) => warn!(path = %path.display(), "exempted path has an unexpected hash - not exempting it via this entry (binary changed since the exception was added, or this is spoofing)"),
-                    Err(_) => {}
+                let Ok(mut f) = open_content() else { continue };
+                match cached_hash(path, &mut f) {
+                    Some(actual) if actual.eq_ignore_ascii_case(sha256) => return true,
+                    Some(_) => warn!(path = %path.display(), "exempted path has an unexpected hash - not exempting it via this entry (binary changed since the exception was added, or this is spoofing)"),
+                    None => {}
                 }
             }
             Exception::Directory { path: dir_path } => {
@@ -164,12 +242,25 @@ pub fn is_exempt(path: &Path) -> bool {
     false
 }
 
-/// Same as `is_exempt`, but resolving the path from a PID's currently
-/// executing binary first - for modules (like the ransomware burst
-/// detector) that only have a PID, not a path, at detection time.
+/// Whether `path` currently matches a configured exception. A `File`
+/// exception requires the file's *current* content to hash to the
+/// recorded digest (cached by content key, see `Cache`): replacing an
+/// exempted binary invalidates its exception automatically. A
+/// `Directory` exception matches by path prefix alone.
+pub fn is_exempt(path: &Path) -> bool {
+    matches_exception(path, || fs::File::open(path))
+}
+
+/// Same as `is_exempt`, for a running process. The path comes from
+/// `readlink(/proc/<pid>/exe)`, but - unlike before - the hash is computed
+/// over `/proc/<pid>/exe` *opened as a file*, which the kernel resolves to
+/// the exact inode the process is executing. Hashing "whatever currently
+/// sits at that path" let a process run one binary while a different,
+/// exempted one occupied the path by the time it was checked.
 pub fn is_exempt_pid(pid: i32) -> bool {
-    let Ok(exe_path) = fs::read_link(format!("/proc/{pid}/exe")) else { return false };
-    is_exempt(&exe_path)
+    let proc_exe = format!("/proc/{pid}/exe");
+    let Ok(exe_path) = fs::read_link(&proc_exe) else { return false };
+    matches_exception(&exe_path, || fs::File::open(&proc_exe))
 }
 
 #[cfg(test)]

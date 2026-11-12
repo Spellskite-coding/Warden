@@ -93,30 +93,50 @@ pub async fn run(
     let status = Arc::new(status);
     let scan_state: Arc<ScanState> = Arc::new(ScanState::default());
 
-    // A review found that a single `accept()` error used to kill this
-    // whole loop (propagated via `?`, ending `run` and therefore the
-    // entire control socket forever, for the rest of the daemon's
-    // lifetime) - a same-uid process exhausting file descriptors
-    // (`EMFILE`) or the system running out of them (`ENFILE`) is exactly
-    // the kind of transient, recoverable condition `accept()` can return,
-    // not a reason to permanently take down the GUI's only channel to the
-    // daemon. Retried with a backoff that grows with consecutive
-    // failures (capped at 2s) instead, mirroring the same pattern already
-    // used for fanotify's `read_events` retry loop.
+    // Bounded concurrency: a permit is taken BEFORE `accept()`, so past
+    // the cap further clients simply wait in the kernel's listen backlog
+    // and consume none of this process's file descriptors. A review found
+    // the old loop accepted and kept every connection forever (no limit,
+    // no idle timeout): any process running as the target user could
+    // open thousands of idle connections and exhaust the daemon's fd
+    // table - and fanotify needs a free fd for *every* event it delivers,
+    // so the detection modules then failed their reads, gave up, and
+    // took the whole daemon (and, once systemd's start limit was hit,
+    // all protection) down with them.
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut consecutive_accept_failures = 0u32;
     loop {
+        let Ok(permit) = permits.clone().acquire_owned().await else { return Ok(()) };
         let stream = match listener.accept().await {
             Ok((stream, _)) => {
                 consecutive_accept_failures = 0;
                 stream
             }
             Err(e) => {
+                // EMFILE/ENFILE are transient: back off instead of letting
+                // one failure end the GUI's only channel to the daemon.
                 consecutive_accept_failures += 1;
                 warn!(error = %e, consecutive_accept_failures, "accept() on control socket failed, retrying");
                 tokio::time::sleep(std::time::Duration::from_millis(200 * consecutive_accept_failures.min(10) as u64)).await;
                 continue;
             }
         };
+
+        // Defense in depth on top of the socket's 0600 owner-only mode:
+        // the kernel-reported credentials of the connecting process must
+        // be the target user's (or root's).
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == target_uid || cred.uid() == 0 => {}
+            Ok(cred) => {
+                warn!(uid = cred.uid(), "control socket connection from an unexpected uid refused");
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, "could not read control socket peer credentials, refusing connection");
+                continue;
+            }
+        }
+
         let history = history.clone();
         let quarantine = quarantine.clone();
         let status = status.clone();
@@ -124,11 +144,43 @@ pub async fn run(
         let custom_rules_dir = custom_rules_dir.clone();
         let target_home = target_home.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, &history, &quarantine, &status, &scan_state, &custom_rules_dir, &target_home).await {
+            let _permit = permit;
+            let ctx = ConnectionContext {
+                history: &history,
+                quarantine: &quarantine,
+                status: &status,
+                scan_state: &scan_state,
+                custom_rules_dir: &custom_rules_dir,
+                target_home: &target_home,
+                target_uid,
+                target_gid,
+            };
+            if let Err(e) = handle_connection(stream, &ctx).await {
                 warn!(error = %e, "control connection ended with error");
             }
         });
     }
+}
+
+/// The GUI opens one short-lived connection per request; a handful of
+/// concurrent ones is plenty.
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+
+/// A connection that sends nothing for this long is closed.
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Upper bound on `History { limit }` - the request is client-controlled.
+const MAX_HISTORY_LIMIT: usize = 2_000;
+
+struct ConnectionContext<'a> {
+    history: &'a HistoryStore,
+    quarantine: &'a Quarantine,
+    status: &'a StatusInfo,
+    scan_state: &'a Arc<ScanState>,
+    custom_rules_dir: &'a Path,
+    target_home: &'a Path,
+    target_uid: u32,
+    target_gid: u32,
 }
 
 /// Generous relative to any real request this protocol ever sends (even
@@ -187,59 +239,67 @@ async fn read_capped_line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> s
 /// already (any local user, this one included, can read whatever's
 /// there directly), and YARA's own live monitor already watches it - an
 /// on-demand scan of the same directory isn't a new privilege.
+#[cfg(test)]
 fn is_scannable_path(path: &Path, target_home: &Path) -> bool {
-    let Ok(canon) = path.canonicalize() else { return false };
-    canon.starts_with(target_home) || canon.starts_with("/tmp")
+    scannable_canonical_path(path, target_home).is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    stream: UnixStream,
-    history: &HistoryStore,
-    quarantine: &Quarantine,
-    status: &StatusInfo,
-    scan_state: &Arc<ScanState>,
-    custom_rules_dir: &Path,
-    target_home: &Path,
-) -> Result<()> {
+/// The canonical form of `path` if it is under the target user's home or
+/// `/tmp`. The scan is then started on this canonical path (not the
+/// client's original string), and - more importantly - runs with the
+/// target user's filesystem credentials (see `scan::spawn`), so even a
+/// symlink swapped in after this check can only lead it to files the user
+/// could already read.
+fn scannable_canonical_path(path: &Path, target_home: &Path) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    (canon.starts_with(target_home) || canon.starts_with("/tmp")).then_some(canon)
+}
+
+async fn handle_connection(stream: UnixStream, ctx: &ConnectionContext<'_>) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
 
-    while let Some(line) = read_capped_line(&mut reader).await.context("reading control request")? {
+    loop {
+        let line = match tokio::time::timeout(IDLE_TIMEOUT, read_capped_line(&mut reader)).await {
+            Ok(r) => r.context("reading control request")?,
+            Err(_) => return Ok(()), // idle client: close quietly
+        };
+        let Some(line) = line else { return Ok(()) };
         if line.trim().is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Request>(&line) {
             Ok(Request::Ping) => Response::Pong,
-            Ok(Request::History { limit }) => match history.recent(limit) {
+            Ok(Request::History { limit }) => match ctx.history.recent(limit.min(MAX_HISTORY_LIMIT)) {
                 Ok(events) => Response::History { events },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Ok(Request::Status) => {
-                let mut live = status.clone();
+                let mut live = ctx.status.clone();
                 live.modules.push(ModuleStatusEntry { name: "exec".to_string(), ready: is_process_running("warden-exec") });
                 live.modules.push(ModuleStatusEntry { name: "network".to_string(), ready: is_process_running("warden-network") });
                 Response::Status(live)
             }
-            Ok(Request::ListQuarantine) => match quarantine.list() {
+            Ok(Request::ListQuarantine) => match ctx.quarantine.list() {
                 Ok(entries) => Response::Quarantine { entries },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Ok(Request::StartScan { paths }) => {
+                let canonical: Vec<Option<PathBuf>> = paths.iter().map(|p| scannable_canonical_path(Path::new(p), ctx.target_home)).collect();
                 if paths.is_empty() {
                     Response::Error { message: "no paths given to scan".to_string() }
-                } else if let Some(bad) = paths.iter().find(|p| !is_scannable_path(Path::new(p), target_home)) {
-                    Response::Error { message: format!("path not allowed (must be under your home directory or /tmp): {bad}") }
-                } else if !scan_state.try_start() {
+                } else if let Some(i) = canonical.iter().position(Option::is_none) {
+                    Response::Error { message: format!("path not allowed (must be under your home directory or /tmp): {}", paths[i]) }
+                } else if !ctx.scan_state.try_start() {
                     Response::Error { message: "a scan is already running".to_string() }
                 } else {
-                    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                    let paths: Vec<PathBuf> = canonical.into_iter().flatten().collect();
                     info!(?paths, "on-demand scan requested via control socket");
-                    crate::scan::spawn(paths, custom_rules_dir.to_path_buf(), history.clone(), scan_state.clone());
+                    crate::scan::spawn(paths, ctx.custom_rules_dir.to_path_buf(), ctx.history.clone(), ctx.scan_state.clone(), ctx.target_uid, ctx.target_gid);
                     Response::ScanStarted
                 }
             }
-            Ok(Request::ScanStatus) => Response::ScanStatus(scan_state.snapshot()),
+            Ok(Request::ScanStatus) => Response::ScanStatus(ctx.scan_state.snapshot()),
             Err(e) => Response::Error { message: format!("invalid request: {e}") },
         };
 
@@ -247,7 +307,6 @@ async fn handle_connection(
         out.push('\n');
         writer.write_all(out.as_bytes()).await.context("writing control response")?;
     }
-    Ok(())
 }
 
 #[cfg(test)]

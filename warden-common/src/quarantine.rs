@@ -1,7 +1,6 @@
-use std::collections::hash_map::DefaultHasher;
-use std::fs::{self, OpenOptions};
-use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,10 +10,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// than this - see its doc comment.
 const QUARANTINE_NAME_MAX_BYTES: usize = 255;
 
+/// Upper bound on the total size of everything sitting in quarantine.
+/// Only consulted on the cross-device *copy* path (a same-filesystem
+/// `rename` costs no extra space at all): without it, anything able to
+/// make a module detect many large files on a filesystem other than
+/// `/var/lib/warden`'s (`/tmp` is a tmpfs on most desktops) could fill
+/// `/var` - and with it the system's logs, package database and
+/// everything else that shares that filesystem - one quarantined copy at
+/// a time. Past the cap the file is neutralized in place instead (see
+/// `take`), never left untouched.
+const QUARANTINE_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 use anyhow::{bail, Context, Result};
-use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{Flock, FlockArg, OFlag};
+use nix::sys::stat::Mode;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
+
+use crate::safe_fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
@@ -24,30 +37,34 @@ pub struct ManifestEntry {
     pub reason: String,
     pub original_path: String,
     /// The file's name inside the quarantine directory, and its stable
-    /// identifier: `{timestamp}_{module}_{pid}_{sanitized original path}`,
-    /// already unique by construction (see `take`) - a GUI restore action
-    /// references an entry by this, not by `original_path` (which isn't
-    /// unique across repeated detections of the same file over time).
+    /// identifier: `{timestamp}_{module}_{pid}_{fingerprint}_{sanitized
+    /// original path}`, unique by construction (see `take`) - a GUI
+    /// restore action references an entry by this, not by
+    /// `original_path` (which isn't unique across repeated detections of
+    /// the same file over time).
     pub quarantine_name: String,
     /// Permission bits (mode & 0o7777 - includes setuid/setgid/sticky) and
     /// ownership captured at the moment of quarantine, so `restore` can
     /// put them back explicitly rather than assuming the move preserved
-    /// them. It usually would (same-filesystem `rename` never touches
-    /// them) but the cross-device fallback (`copy`) does NOT preserve
-    /// ownership, and a quarantined *system* binary (a setuid/setgid
-    /// helper wrongly flagged, say) coming back with the wrong owner or a
-    /// stripped setuid bit would be a real, silent functional regression -
-    /// not just "restored", but restored broken.
+    /// them (the cross-device copy path never does).
     #[serde(default)]
     pub original_mode: u32,
     #[serde(default)]
     pub original_uid: u32,
     #[serde(default)]
     pub original_gid: u32,
+    /// SHA-256 of the quarantined content, computed while it was being
+    /// moved/copied - evidence for an analyst (a hash to look up or pivot
+    /// on) and an integrity reference for the quarantined copy itself.
+    /// Empty for entries written before this field existed.
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 /// Moves files a detection module flagged as malicious out of harm's way and
-/// keeps an append-only JSONL manifest so the user (or a future GUI) can
+/// keeps an append-only JSONL manifest so the user (or the GUI) can
 /// review/restore them later. Shared across every detection module so
 /// quarantined evidence always lands in one place.
 #[derive(Clone)]
@@ -55,134 +72,170 @@ pub struct Quarantine {
     dir: PathBuf,
 }
 
+/// What `take` did with the content it copied, when it had to copy.
+enum CopyOutcome {
+    Copied { sha256: String, size: u64 },
+    OverQuota,
+}
+
 impl Quarantine {
     /// Creates (or reuses) the quarantine directory and enforces `0700`
     /// on it explicitly - never trusts the umask, and re-applies the mode
-    /// even if the directory already existed, in case it was ever
-    /// recreated by hand or restored from a backup with looser
-    /// permissions. This directory holds raw malware samples and
-    /// ransomware-affected user documents alongside a manifest naming
-    /// exactly what was flagged and why; relying on an installer script
-    /// to `chmod` it once was found, in review, to leave it world-
-    /// readable in any code path that creates it some other way (e.g.
-    /// running the daemon binary directly without ever running
-    /// `install.sh` first).
+    /// even if the directory already existed. It holds raw malware samples
+    /// and ransomware-affected user documents alongside a manifest naming
+    /// exactly what was flagged and why.
     pub fn new(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating quarantine dir {}", dir.display()))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| format!("setting permissions on {}", dir.display()))?;
         Ok(Self { dir: dir.to_path_buf() })
     }
 
-    /// Copies `original`'s bytes to `dest`, deliberately NOT preserving
-    /// the source's permission bits the way `fs::copy` does - see
-    /// `take`'s call site for why (a live seccomp restriction on setting
-    /// setuid/setgid bits). `File::create`'s own default mode
-    /// (umask-based, never setuid/setgid) is left as-is on `dest`.
-    fn copy_contents_without_preserving_mode(src: &Path, dest: &Path) -> std::io::Result<()> {
-        let mut source = fs::File::open(src)?;
-        let mut destination = fs::File::create(dest)?;
-        std::io::copy(&mut source, &mut destination)?;
-        Ok(())
+    fn used_bytes(&self) -> u64 {
+        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+
+    /// Copies an already-opened source into a brand new `dest`, hashing
+    /// as it goes. `dest` is created `O_EXCL|O_NOFOLLOW` with mode `0600`
+    /// and never inherits the source's mode: copying a setuid source's
+    /// mode bits would hit `RestrictSUIDSGID=true` in the systemd unit
+    /// (a seccomp-level refusal to set either bit), which used to make
+    /// quarantining a live setuid backdoor fail on every single attempt.
+    /// The real original mode is still recorded in the manifest.
+    fn copy_open_file_to(&self, mut source: &File, dest: &Path) -> std::io::Result<CopyOutcome> {
+        let size = source.metadata()?.len();
+        if self.used_bytes().saturating_add(size) > QUARANTINE_MAX_TOTAL_BYTES {
+            return Ok(CopyOutcome::OverQuota);
+        }
+        source.seek(SeekFrom::Start(0))?;
+        let mut destination = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dest)?;
+
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut source, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            destination.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        destination.sync_all()?;
+        Ok(CopyOutcome::Copied { sha256: hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(), size: copied })
+    }
+
+    fn build_quarantine_name(stamp: u64, module: &str, pid: i32, original: &Path) -> String {
+        let sanitized = original.to_string_lossy().replace('/', "_");
+        // The flattened original path can be up to PATH_MAX (4096 bytes),
+        // while a single path component is capped at NAME_MAX (255): an
+        // unbounded name used to make both `rename` and the copy fallback
+        // fail with ENAMETOOLONG - a 100% reliable Enforce-mode bypass for
+        // file-only modules. The readable tail is truncated to fit; the
+        // fingerprint (SHA-256 of the full, untruncated path) is what
+        // keeps two overlong paths sharing a prefix from colliding.
+        let fingerprint = &safe_fs::sha256_hex_of(safe_fs::path_bytes(original))[..16];
+        let prefix = format!("{stamp}_{module}_{pid}_{fingerprint}_");
+        let budget = QUARANTINE_NAME_MAX_BYTES.saturating_sub(prefix.len());
+        let mut cut = budget.min(sanitized.len());
+        while cut > 0 && !sanitized.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let name = format!("{prefix}{}", &sanitized[..cut]);
+        debug_assert!(name.len() <= QUARANTINE_NAME_MAX_BYTES);
+        name
     }
 
     /// Moves `original` into quarantine and records it in the manifest.
     /// Returns `Ok(None)` if the file was already gone by the time we got to
     /// it (e.g. the process deleted it itself).
+    ///
+    /// A symlink is never followed: it is removed itself instead. Anything
+    /// other than a regular file (a FIFO, device, socket or directory) is
+    /// refused - opening a FIFO used to block the calling module forever.
+    ///
+    /// Same-filesystem: `rename(2)` (never follows symlinks, atomic).
+    /// Cross-device (always the case under the unit's `ProtectSystem=strict`,
+    /// where every `ReadWritePaths=` entry is its own bind mount): the
+    /// content is read through ONE descriptor opened `O_NOFOLLOW`, and the
+    /// original is only unlinked afterwards if the path still names that
+    /// exact inode - a review found the old path-based `File::open` would
+    /// follow a symlink swapped in after the initial check, making root
+    /// copy an arbitrary file of the attacker's choosing into quarantine.
+    ///
+    /// Past `QUARANTINE_MAX_TOTAL_BYTES`, the file is neutralized in place
+    /// (`fchmod 000` on the same descriptor - no longer readable, writable
+    /// or executable by its owner) and an error explains why it was not
+    /// moved, so the detection is still reported as not fully remediated.
     pub fn take(&self, original: &Path, module: &str, pid: i32, reason: &str) -> Result<Option<PathBuf>> {
-        // Re-resolve by path and refuse to follow a symlink: the
-        // cross-device fallback below uses fs::copy, which (unlike
-        // fs::rename) follows symlinks, and would otherwise let anything
-        // capable of replacing this path with a symlink make root read and
-        // copy an arbitrary target it points to.
         let Ok(meta) = fs::symlink_metadata(original) else {
             return Ok(None);
         };
         if meta.file_type().is_symlink() {
-            warn!(
-                path = %original.display(),
-                pid,
-                "path to quarantine is a symlink, refusing to follow it; removing the symlink itself instead"
-            );
+            warn!(path = %original.display(), pid, "path to quarantine is a symlink, refusing to follow it; removing the symlink itself instead");
             let _ = fs::remove_file(original);
             return Ok(None);
         }
-
-        let original_mode = meta.mode() & 0o7777;
-        let original_uid = meta.uid();
-        let original_gid = meta.gid();
+        if !meta.is_file() {
+            bail!("refusing to quarantine {}: not a regular file", original.display());
+        }
 
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let sanitized = original.to_string_lossy().replace('/', "_");
-
-        // A review found this used to be `{stamp}_{module}_{pid}_{sanitized}`
-        // with no bound on `sanitized`'s length - the flattened original
-        // path, which for any real file can be up to `PATH_MAX` (4096
-        // bytes). The kernel caps a single path component at `NAME_MAX`
-        // (255 bytes), so any sufficiently long path made `fs::rename`
-        // *and* the cross-device `copy` fallback both fail with
-        // `ENAMETOOLONG` - silently, since the error path below is only
-        // logged, not treated as fatal. For persistence/privesc/YARA
-        // (which have no process to kill and rely entirely on quarantine
-        // to remediate) that meant a 100% reliable Enforce-mode bypass:
-        // drop the malicious payload under a long enough filename and it
-        // is detected but never actually removed. Truncating the
-        // human-readable tail at a safe byte budget fixes the immediate
-        // failure; the fingerprint below (a hash of the *full,
-        // untruncated* original path) is what actually guarantees
-        // uniqueness once that tail is lossy - two different overlong
-        // paths that happen to share the same truncated prefix must still
-        // never collide on the same quarantine_name.
-        let mut hasher = DefaultHasher::new();
-        original.hash(&mut hasher);
-        let fingerprint = hasher.finish();
-
-        let prefix = format!("{stamp}_{module}_{pid}_{fingerprint:016x}_");
-        let budget = QUARANTINE_NAME_MAX_BYTES.saturating_sub(prefix.len());
-        // NAME_MAX is a byte limit, not a char limit, and `sanitized` can
-        // contain multi-byte UTF-8 (an original path with non-ASCII
-        // characters) - truncate at the nearest valid char boundary at or
-        // before `budget`, never mid-codepoint, so the result is always
-        // valid UTF-8.
-        let mut cut = budget.min(sanitized.len());
-        while cut > 0 && !sanitized.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let quarantine_name = format!("{prefix}{}", &sanitized[..cut]);
-        debug_assert!(quarantine_name.len() <= QUARANTINE_NAME_MAX_BYTES);
+        let quarantine_name = Self::build_quarantine_name(stamp, module, pid, original);
         let dest = self.dir.join(&quarantine_name);
 
-        match fs::rename(original, &dest) {
-            Ok(()) => {}
-            Err(_) => {
-                // Not plain `fs::copy`: found live, under the systemd
-                // unit's `ProtectSystem=strict` sandbox specifically -
-                // each `ReadWritePaths=` entry becomes its own bind
-                // mount, so `/tmp` and the quarantine dir now look like
-                // different devices to the kernel even on the same
-                // physical filesystem, meaning `rename` ALWAYS falls
-                // back to this path in practice, not just on a genuinely
-                // separate filesystem. `fs::copy` preserves the source's
-                // full permission bits, including setuid/setgid - which
-                // `RestrictSUIDSGID=true` (same unit file) blocks at the
-                // seccomp level as a `chmod`/`fchmod` that tries to SET
-                // either bit, so quarantining a live setuid backdoor
-                // (exactly warden-privesc's core job) failed outright,
-                // repeating forever every poll tick. The quarantined
-                // copy never needs to carry the live setuid bit anyway -
-                // it's an inert file sitting in a 0700 directory, not
-                // meant to be executed - so copying content manually and
-                // leaving the destination at `File::create`'s own
-                // (umask-based, never-setuid) default mode sidesteps the
-                // blocked syscall entirely. The real original mode is
-                // still captured in `original_mode` below, unaffected -
-                // this only changes what mode the COPY sitting in
-                // quarantine gets, not what's reported or later restored.
-                Self::copy_contents_without_preserving_mode(original, &dest).with_context(|| format!("copying {} to quarantine", original.display()))?;
-                let _ = fs::remove_file(original);
+        let (original_mode, original_uid, original_gid, sha256, size_bytes) = match fs::rename(original, &dest) {
+            Ok(()) => {
+                // `rename` moved whatever inode the path named at that
+                // instant; describe what actually landed in quarantine
+                // (root-only directory, nothing can swap it any more).
+                let moved = safe_fs::open_regular_nofollow(&dest).with_context(|| format!("opening quarantined copy {}", dest.display()))?;
+                let m = moved.metadata()?;
+                let mut reader = &moved;
+                let sha = safe_fs::sha256_hex(&mut reader).unwrap_or_default();
+                // Drop any setuid/setgid bit on the inert copy: it was
+                // moved, not copied, so it would otherwise keep them.
+                if m.mode() & 0o6000 != 0 {
+                    let _ = nix::sys::stat::fchmod(moved.as_fd(), Mode::from_bits_truncate(0o600));
+                }
+                (m.mode() & 0o7777, m.uid(), m.gid(), sha, m.len())
             }
-        }
+            Err(_) => {
+                let source = match safe_fs::open_regular_nofollow(original) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e).with_context(|| format!("opening {} for quarantine without following symlinks", original.display())),
+                };
+                let src_meta = source.metadata()?;
+                match self.copy_open_file_to(&source, &dest).with_context(|| format!("copying {} to quarantine", original.display()))? {
+                    CopyOutcome::OverQuota => {
+                        let _ = nix::sys::stat::fchmod(source.as_fd(), Mode::empty());
+                        bail!(
+                            "quarantine is over its {} GiB cap: {} was neutralized in place (mode 000) instead of being moved",
+                            QUARANTINE_MAX_TOTAL_BYTES >> 30,
+                            original.display()
+                        );
+                    }
+                    CopyOutcome::Copied { sha256, size } => {
+                        // Only unlink the original if the path STILL names
+                        // the inode we just copied - otherwise something
+                        // replaced it in the meantime and deleting it would
+                        // destroy a file we never inspected.
+                        match fs::symlink_metadata(original) {
+                            Ok(now) if !now.file_type().is_symlink() && now.dev() == src_meta.dev() && now.ino() == src_meta.ino() => {
+                                let _ = fs::remove_file(original);
+                            }
+                            Ok(_) => warn!(path = %original.display(), "path was replaced after being copied to quarantine; leaving the new file in place"),
+                            Err(_) => {}
+                        }
+                        (src_meta.mode() & 0o7777, src_meta.uid(), src_meta.gid(), sha256, size)
+                    }
+                }
+            }
+        };
 
-        info!(original = %original.display(), quarantined_as = %dest.display(), module, pid, "file quarantined");
+        info!(original = %original.display(), quarantined_as = %dest.display(), module, pid, sha256 = %sha256, "file quarantined");
 
         if let Err(e) = self.append_manifest(&ManifestEntry {
             quarantined_at_unix: stamp,
@@ -194,6 +247,8 @@ impl Quarantine {
             original_mode,
             original_uid,
             original_gid,
+            sha256,
+            size_bytes,
         }) {
             error!(error = %e, "failed to write quarantine manifest entry");
         }
@@ -209,21 +264,11 @@ impl Quarantine {
         self.dir.join("manifest.lock")
     }
 
-    /// Acquires an exclusive advisory lock (`flock(2)`) shared by every
-    /// process that ever touches this quarantine directory's manifest -
-    /// `warden` itself, `warden-exec`, `warden-network`, and every
-    /// detection module each run in their own process, all sharing this
-    /// one directory. A review found a real lost-write race without this:
-    /// `restore()` reads the whole manifest, moves the file, then
-    /// rewrites the manifest with everything *except* the restored entry.
-    /// If another process's `take()` appended a brand new entry in
-    /// between that read and that rewrite, the rewrite's full-file
-    /// overwrite silently discarded it, even though the file it described
-    /// really was sitting in quarantine with no manifest record naming it
-    /// afterward. Held for the entire read-modify-write section in
-    /// `restore()`, and around every single `append_manifest` call, so
-    /// the two paths fully serialize against each other and against
-    /// themselves across processes, instead of racing.
+    /// Exclusive `flock(2)` shared by every process touching this
+    /// quarantine directory (`warden`, `warden-exec`, `warden-network`,
+    /// one-shot pkexec actions). Held for `restore()`'s entire
+    /// read-modify-write and around every append, so a concurrent `take()`
+    /// can never be silently dropped by a restore's stale-snapshot rewrite.
     fn lock_manifest(&self) -> Result<Flock<fs::File>> {
         let path = self.lock_path();
         let f = OpenOptions::new()
@@ -231,6 +276,7 @@ impl Quarantine {
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         Flock::lock(f, FlockArg::LockExclusive).map_err(|(_, e)| anyhow::anyhow!("flock on {}: {e}", path.display()))
@@ -242,38 +288,22 @@ impl Quarantine {
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(self.manifest_path())
             .with_context(|| format!("opening {}", self.manifest_path().display()))?;
-        // `.mode(0o600)` above only governs the permissions a *newly
-        // created* file gets - confirmed live, the hard way: a manifest
-        // that already existed from before this hardening (e.g. an
-        // in-place upgrade of a running install) kept its old, looser
-        // mode indefinitely, since `open()` ignores the mode argument
-        // entirely once `O_CREAT` doesn't actually need to create
-        // anything. Re-applied explicitly on every call instead, on the
-        // already-open handle (no separate path-based TOCTOU), the same
-        // "never trust it survived, always re-assert it" pattern
-        // `Quarantine::new` already uses for the directory itself.
+        // `.mode()` only applies on creation; a manifest from an older
+        // install keeps its looser mode unless re-asserted on the handle.
         f.set_permissions(fs::Permissions::from_mode(0o600)).with_context(|| format!("hardening permissions on {}", self.manifest_path().display()))?;
-        // A single `write_all` on the fully-built line, not `writeln!`
-        // directly against `f`: a review found `writeln!` here issues two
-        // separate `write(2)` syscalls (the JSON string, then the
-        // newline), and while each individual `write(2)` to an
-        // `O_APPEND` fd is atomic with respect to other writers, a *pair*
-        // of them is not - a concurrent writer's entire line could land
-        // in between this one's two writes, corrupting both into one
-        // garbled, unparseable line. Building the complete line first and
-        // writing it in one call closes that even without the lock above,
-        // though the lock alone would already fully serialize this too.
+        // One `write_all` of the complete line: a single write(2) to an
+        // O_APPEND fd is atomic with respect to other writers, a pair is not.
         let mut line = serde_json::to_string(entry)?;
         line.push('\n');
         f.write_all(line.as_bytes())?;
         Ok(())
     }
 
-    /// Every file currently sitting in quarantine, for a GUI to list.
-    /// Malformed lines are skipped rather than failing the whole read,
-    /// same reasoning as `HistoryStore::recent`.
+    /// Every file currently sitting in quarantine, for the GUI to list.
+    /// Malformed lines are skipped rather than failing the whole read.
     pub fn list(&self) -> Result<Vec<ManifestEntry>> {
         let data = match fs::read_to_string(self.manifest_path()) {
             Ok(d) => d,
@@ -296,73 +326,88 @@ impl Quarantine {
 
     /// Moves a quarantined file back to its original location and removes
     /// it from the manifest - the GUI's "restore" action for a false
-    /// positive. Refuses to overwrite anything already sitting at the
-    /// original path (e.g. the package that shipped it was reinstalled
-    /// since) rather than silently clobbering it.
+    /// positive. Runs as root (via pkexec), into a directory that very
+    /// often belongs to an unprivileged user, so every step is descriptor-
+    /// based and never follows a symlink:
     ///
-    /// Uses `renameat2(..., RENAME_NOREPLACE)` for the same-filesystem
-    /// case specifically to close a TOCTOU window a review pointed out:
-    /// an earlier version checked `dest.exists()` and then called a plain
-    /// `rename` afterward, leaving a gap where something could be created
-    /// at `dest` in between, silently overwritten by the rename instead
-    /// of the "refuses to overwrite" guarantee actually holding. The
-    /// kernel checks existence and performs the move as one atomic
-    /// operation instead.
+    /// 1. The destination directory is opened by walking its path one
+    ///    component at a time with `O_NOFOLLOW` (missing components are
+    ///    created relative to their verified parent). A symlink planted
+    ///    anywhere along the original path makes the restore fail instead
+    ///    of redirecting it - a review found the old `File::open(parent)`
+    ///    followed such a link, letting a user-owned process steer a
+    ///    root-run restore into `/etc/profile.d` or similar.
+    /// 2. Original owner and mode are applied with `fchown`/`fchmod` to the
+    ///    quarantined file *while it is still inside the root-only
+    ///    quarantine directory*. The old code applied them by path AFTER
+    ///    the move, into the user's directory: swapping the restored file
+    ///    for a symlink in that window made root `chown` an arbitrary file
+    ///    (e.g. `/etc/shadow`) to the user.
+    /// 3. `renameat2(..., RENAME_NOREPLACE)` between the two directory fds:
+    ///    atomic, and a pre-existing file - including a dangling symlink -
+    ///    makes it fail with `EEXIST` instead of being overwritten.
+    /// 4. Cross-device fallback: the content is copied into a file created
+    ///    `O_CREAT|O_EXCL|O_NOFOLLOW` relative to the verified directory fd
+    ///    (the old `fs::copy` followed a dangling symlink at the
+    ///    destination and wrote the quarantined content through it as root).
     pub fn restore(&self, quarantine_name: &str) -> Result<PathBuf> {
-        // Held for the whole read-modify-write below (list -> move file
-        // -> rewrite manifest), not just the final rewrite - see
-        // `lock_manifest`'s doc comment for the lost-write race this
-        // closes.
         let _lock = self.lock_manifest()?;
         let entries = self.list()?;
         let Some(entry) = entries.iter().find(|e| e.quarantine_name == quarantine_name) else {
             bail!("no quarantined file with id {quarantine_name:?}");
         };
-
-        let source = self.dir.join(&entry.quarantine_name);
-        let dest = PathBuf::from(&entry.original_path);
-
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        if entry.quarantine_name.contains('/') || entry.quarantine_name.starts_with('.') {
+            bail!("refusing a malformed quarantine id {:?}", entry.quarantine_name);
         }
 
-        let source_parent = source.parent().context("quarantined file path has no parent directory")?;
+        let dest = PathBuf::from(&entry.original_path);
         let dest_parent = dest.parent().context("restore destination has no parent directory")?;
-        let source_name = source.file_name().context("quarantined file path has no file name")?;
         let dest_name = dest.file_name().context("restore destination has no file name")?;
-        let source_dirfd = fs::File::open(source_parent).with_context(|| format!("opening {}", source_parent.display()))?;
-        let dest_dirfd = fs::File::open(dest_parent).with_context(|| format!("opening {}", dest_parent.display()))?;
 
-        match nix::fcntl::renameat2(&source_dirfd, source_name, &dest_dirfd, dest_name, nix::fcntl::RenameFlags::RENAME_NOREPLACE) {
-            Ok(()) => {}
+        let source_dir = safe_fs::open_dir_nofollow(&self.dir, None).with_context(|| format!("opening quarantine dir {}", self.dir.display()))?;
+        let dest_dir = safe_fs::open_dir_nofollow(dest_parent, Some(0o755)).with_context(|| {
+            format!("opening {} without following symlinks (the original location may have been replaced by a symlink - refusing to restore through it)", dest_parent.display())
+        })?;
+
+        let source_fd = nix::fcntl::openat(source_dir.as_fd(), entry.quarantine_name.as_str(), OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, Mode::empty())
+            .with_context(|| format!("opening quarantined file {}", entry.quarantine_name))?;
+        let source = File::from(source_fd);
+        if !source.metadata()?.is_file() {
+            bail!("quarantined entry {} is not a regular file", entry.quarantine_name);
+        }
+
+        let uid = Some(nix::unistd::Uid::from_raw(entry.original_uid));
+        let gid = Some(nix::unistd::Gid::from_raw(entry.original_gid));
+        let mode = Mode::from_bits_truncate(entry.original_mode & 0o7777);
+
+        match nix::fcntl::renameat2(source_dir.as_fd(), entry.quarantine_name.as_str(), dest_dir.as_fd(), dest_name, nix::fcntl::RenameFlags::RENAME_NOREPLACE) {
+            Ok(()) => {
+                // Same inode, now at its original name. Ownership first:
+                // chown(2) clears setuid/setgid, so the mode must come after.
+                // Applied through the descriptor opened in the root-only
+                // directory before the move - never by path.
+                nix::unistd::fchown(source.as_fd(), uid, gid).with_context(|| format!("restoring ownership on {}", dest.display()))?;
+                nix::sys::stat::fchmod(source.as_fd(), mode).with_context(|| format!("restoring permissions on {}", dest.display()))?;
+            }
             Err(nix::errno::Errno::EEXIST) => bail!("cannot restore: {} already exists", dest.display()),
             Err(nix::errno::Errno::EXDEV) => {
-                // Cross-device: RENAME_NOREPLACE can't help here since
-                // there's no single-syscall cross-filesystem move: fall
-                // back to a plain existence check + copy. Same residual
-                // TOCTOU as before, but only reachable for a quarantine
-                // dir/original-path pair spanning filesystems, unlike
-                // the common same-filesystem case above.
-                if dest.exists() {
-                    bail!("cannot restore: {} already exists", dest.display());
-                }
-                fs::copy(&source, &dest).with_context(|| format!("copying {} back to {}", source.display(), dest.display()))?;
-                fs::remove_file(&source).ok();
+                let out_fd = nix::fcntl::openat(
+                    dest_dir.as_fd(),
+                    dest_name,
+                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| if e == nix::errno::Errno::EEXIST { anyhow::anyhow!("cannot restore: {} already exists", dest.display()) } else { anyhow::anyhow!("creating {}: {e}", dest.display()) })?;
+                let mut out = File::from(out_fd);
+                let mut src = &source;
+                std::io::copy(&mut src, &mut out).with_context(|| format!("copying quarantined content back to {}", dest.display()))?;
+                nix::unistd::fchown(out.as_fd(), uid, gid).with_context(|| format!("restoring ownership on {}", dest.display()))?;
+                nix::sys::stat::fchmod(out.as_fd(), mode).with_context(|| format!("restoring permissions on {}", dest.display()))?;
+                out.sync_all().ok();
+                let _ = nix::unistd::unlinkat(source_dir.as_fd(), entry.quarantine_name.as_str(), nix::unistd::UnlinkatFlags::NoRemoveDir);
             }
-            Err(e) => return Err(e).with_context(|| format!("restoring {} to {}", source.display(), dest.display())),
+            Err(e) => return Err(e).with_context(|| format!("restoring {} to {}", entry.quarantine_name, dest.display())),
         }
-
-        // Explicitly re-applied rather than trusted to have survived the
-        // move: a same-filesystem `rename` always preserves them, but this
-        // must be correct unconditionally, including the cross-device
-        // `copy` fallback above (which does not preserve ownership) - a
-        // restored system binary is only actually useful if it comes back
-        // with the exact mode (setuid/setgid included) and owner it had
-        // before, not just the same bytes.
-        let mode = fs::Permissions::from_mode(entry.original_mode);
-        fs::set_permissions(&dest, mode).with_context(|| format!("restoring permissions on {}", dest.display()))?;
-        nix::unistd::chown(&dest, Some(nix::unistd::Uid::from_raw(entry.original_uid)), Some(nix::unistd::Gid::from_raw(entry.original_gid)))
-            .with_context(|| format!("restoring ownership on {}", dest.display()))?;
 
         let remaining: Vec<&ManifestEntry> = entries.iter().filter(|e| e.quarantine_name != quarantine_name).collect();
         self.rewrite_manifest(&remaining)?;
@@ -378,33 +423,17 @@ impl Quarantine {
         Ok(dest)
     }
 
-    /// Atomic rewrite (temp file + rename) rather than editing the
-    /// append-only file in place: `restore` is a rare, deliberate action
-    /// (not the hot detection path `take`/`append_manifest` are), so the
-    /// simplicity of "write the whole new state, then swap it in" is worth
-    /// it here, and avoids ever leaving the manifest torn mid-edit.
+    /// Atomic rewrite (temp file + fsync + rename) of the whole manifest -
+    /// `restore` is a rare, deliberate action, so "write the new state,
+    /// then swap it in" is worth its simplicity and never leaves a torn
+    /// manifest behind.
     fn rewrite_manifest(&self, entries: &[&ManifestEntry]) -> Result<()> {
-        let tmp_path = self.dir.join("manifest.jsonl.tmp");
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("creating {}", tmp_path.display()))?;
-        // Same reasoning as `append_manifest`'s explicit re-chmod: a
-        // stale `.tmp` left behind by an interrupted rewrite (a crash
-        // between this `open` and the `rename` below, from some earlier
-        // run) would otherwise keep whatever permissions it already had,
-        // since `.mode(0o600)` only takes effect when `open` actually
-        // creates the file.
-        f.set_permissions(fs::Permissions::from_mode(0o600)).with_context(|| format!("hardening permissions on {}", tmp_path.display()))?;
+        let mut data = String::new();
         for entry in entries {
-            writeln!(f, "{}", serde_json::to_string(entry)?)?;
+            data.push_str(&serde_json::to_string(entry)?);
+            data.push('\n');
         }
-        f.sync_all().ok();
-        fs::rename(&tmp_path, self.manifest_path()).with_context(|| format!("replacing {}", self.manifest_path().display()))?;
-        Ok(())
+        safe_fs::write_atomic(&self.manifest_path(), data.as_bytes(), 0o600).with_context(|| format!("replacing {}", self.manifest_path().display()))
     }
 }
 
@@ -418,6 +447,10 @@ mod tests {
         dir
     }
 
+    fn my_ids() -> (u32, u32) {
+        (nix::unistd::getuid().as_raw(), nix::unistd::getgid().as_raw())
+    }
+
     #[test]
     fn take_then_list_then_restore_round_trips() {
         let qdir = temp_dir("roundtrip");
@@ -427,6 +460,7 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         let original = src_dir.join("payload.sh");
         fs::write(&original, b"echo hi").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o750)).unwrap();
 
         let dest = quarantine.take(&original, "yara", -1, "matched a rule").unwrap().unwrap();
         assert!(dest.exists());
@@ -435,10 +469,13 @@ mod tests {
         let listed = quarantine.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].original_path, original.display().to_string());
+        assert_eq!(listed[0].sha256, safe_fs::sha256_hex_of(b"echo hi"), "the manifest must record the content hash");
+        assert_eq!(listed[0].size_bytes, 7);
 
         let restored = quarantine.restore(&listed[0].quarantine_name).unwrap();
         assert_eq!(restored, original);
-        assert!(original.exists());
+        assert_eq!(fs::read(&original).unwrap(), b"echo hi");
+        assert_eq!(fs::metadata(&original).unwrap().mode() & 0o7777, 0o750, "the original mode must come back");
         assert!(!dest.exists());
         assert!(quarantine.list().unwrap().is_empty());
 
@@ -446,43 +483,50 @@ mod tests {
         fs::remove_dir_all(&src_dir).ok();
     }
 
-    /// Regression test for a bug found live during red-team validation:
-    /// under the systemd unit's `ProtectSystem=strict` sandbox, `rename`
-    /// between `/tmp` and the quarantine dir always falls back to a copy
-    /// (separate bind mounts look cross-device to the kernel even on the
-    /// same physical filesystem), and plain `fs::copy` propagating a
-    /// setuid source's mode bits onto the destination hit
-    /// `RestrictSUIDSGID=true` (same unit), making every attempt to
-    /// quarantine a live setuid backdoor fail - repeating forever, since
-    /// `warden-privesc`'s poll loop retries on every tick. Confirmed here
-    /// at the level that actually matters: the quarantined copy's mode
-    /// must never carry the setuid/setgid bits the source had, no matter
-    /// how permissive the source was.
+    /// The copy path must never carry the source's setuid/setgid bits onto
+    /// the quarantined copy (blocked by `RestrictSUIDSGID=true`, and an
+    /// inert copy has no business keeping them anyway).
     #[test]
-    fn copy_contents_without_preserving_mode_strips_setuid() {
-        let dir = temp_dir("no-setuid-copy");
-        fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("setuid_source");
-        let dest = dir.join("quarantined_copy");
+    fn copied_quarantine_file_never_keeps_setuid() {
+        let qdir = temp_dir("no-setuid-copy");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let src_dir = temp_dir("no-setuid-copy-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("setuid_source");
         fs::write(&src, b"fake elf content").unwrap();
         fs::set_permissions(&src, fs::Permissions::from_mode(0o6755)).unwrap();
 
-        Quarantine::copy_contents_without_preserving_mode(&src, &dest).unwrap();
+        let dest = qdir.join("copy");
+        let source = safe_fs::open_regular_nofollow(&src).unwrap();
+        assert!(matches!(quarantine.copy_open_file_to(&source, &dest).unwrap(), CopyOutcome::Copied { .. }));
 
-        assert_eq!(fs::read(&dest).unwrap(), b"fake elf content", "content must still be copied correctly");
-        let dest_mode = fs::symlink_metadata(&dest).unwrap().mode() & 0o7000;
-        assert_eq!(dest_mode, 0, "the quarantined copy must never carry the source's setuid/setgid/sticky bits");
+        assert_eq!(fs::read(&dest).unwrap(), b"fake elf content");
+        assert_eq!(fs::symlink_metadata(&dest).unwrap().mode() & 0o7000, 0, "the quarantined copy must never carry setuid/setgid/sticky bits");
 
-        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&src_dir).ok();
     }
 
-    /// Regression test for the confirmed lost-write race: many processes
-    /// (simulated here with threads - `flock` locks are per open file
-    /// description, so a fresh `open()` per `lock_manifest()` call
-    /// behaves identically whether it comes from a thread or a separate
-    /// process) appending concurrently must never lose or corrupt an
-    /// entry, which the old two-syscall `writeln!` plus lack of any
-    /// cross-process serialization could do.
+    /// Same guarantee on the same-filesystem `rename` path, which moves
+    /// the inode itself and would otherwise keep its bits.
+    #[test]
+    fn renamed_quarantine_file_has_setuid_stripped_but_original_mode_recorded() {
+        let qdir = temp_dir("rename-setuid");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let src_dir = temp_dir("rename-setuid-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("backdoor");
+        fs::write(&src, b"x").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let dest = quarantine.take(&src, "privesc", -1, "test").unwrap().unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o7000, 0);
+        assert_eq!(quarantine.list().unwrap()[0].original_mode, 0o4755);
+
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&src_dir).ok();
+    }
+
     #[test]
     fn concurrent_appends_do_not_lose_or_corrupt_entries() {
         let qdir = temp_dir("concurrent-append");
@@ -503,6 +547,8 @@ mod tests {
                             original_mode: 0,
                             original_uid: 0,
                             original_gid: 0,
+                            sha256: String::new(),
+                            size_bytes: 0,
                         })
                         .unwrap();
                     }
@@ -513,18 +559,10 @@ mod tests {
             h.join().unwrap();
         }
 
-        let entries = quarantine.list().unwrap();
-        assert_eq!(entries.len(), 8 * 20, "every concurrently appended entry must survive intact and parseable, none lost to interleaving");
-
+        assert_eq!(quarantine.list().unwrap().len(), 8 * 20, "every concurrently appended entry must survive intact and parseable");
         fs::remove_dir_all(&qdir).ok();
     }
 
-    /// Regression test for the specific lost-write scenario a review
-    /// found: `restore()`'s read-modify-write (list, move file, rewrite
-    /// manifest minus the restored entry) used to have no lock around it,
-    /// so a `take()` that appended a brand new entry while a `restore()`
-    /// was in flight elsewhere had that append silently discarded by the
-    /// restore's stale-snapshot rewrite.
     #[test]
     fn concurrent_take_during_restore_does_not_lose_the_new_entry() {
         let qdir = temp_dir("concurrent-restore-take");
@@ -554,50 +592,33 @@ mod tests {
         take_handle.join().unwrap().unwrap();
 
         let remaining = quarantine.list().unwrap();
-        assert_eq!(remaining.len(), 1, "the concurrently-quarantined second file must still be recorded in the manifest, not silently dropped");
+        assert_eq!(remaining.len(), 1, "the concurrently-quarantined second file must still be recorded");
         assert!(remaining[0].original_path.ends_with("second.sh"));
 
         fs::remove_dir_all(&qdir).ok();
         fs::remove_dir_all(&src_dir).ok();
     }
 
-    /// Regression test for WD-01: a filename long enough that the old
-    /// unbounded `{stamp}_{module}_{pid}_{sanitized}` format would exceed
-    /// `NAME_MAX` (255 bytes) and make both `fs::rename` and the
-    /// cross-device `copy` fallback fail with `ENAMETOOLONG`, silently
-    /// leaving the malicious file in place despite being "detected".
     #[test]
     fn take_succeeds_on_an_overlong_original_path() {
         let qdir = temp_dir("overlong-name");
         let quarantine = Quarantine::new(&qdir).unwrap();
 
         let src_dir = temp_dir("overlong-name-src");
-        fs::create_dir_all(&src_dir).unwrap();
-        // NAME_MAX itself also bounds a single component we can actually
-        // create on most filesystems, so build the length up through
-        // nested directories instead - `take`'s flattening (`/` -> `_`)
-        // is what turns that back into one long component.
         let long_name = "a".repeat(200);
         let nested = src_dir.join(&long_name).join(&long_name).join("payload.sh");
         fs::create_dir_all(nested.parent().unwrap()).unwrap();
         fs::write(&nested, b"echo hi").unwrap();
 
         let dest = quarantine.take(&nested, "yara", -1, "matched a rule").unwrap().unwrap();
-        assert!(dest.exists(), "quarantined copy must exist despite the overlong original path");
-        assert!(!nested.exists(), "original must be gone (moved or removed after copy)");
-        assert!(
-            dest.file_name().unwrap().len() <= QUARANTINE_NAME_MAX_BYTES,
-            "quarantine_name must never exceed NAME_MAX"
-        );
+        assert!(dest.exists());
+        assert!(!nested.exists());
+        assert!(dest.file_name().unwrap().len() <= QUARANTINE_NAME_MAX_BYTES);
 
         fs::remove_dir_all(&qdir).ok();
         fs::remove_dir_all(&src_dir).ok();
     }
 
-    /// Regression test for the fingerprint added alongside the truncation
-    /// fix above: two distinct overlong paths that share the same 200-byte
-    /// prefix (and so would truncate to an identical tail) must still
-    /// produce distinct quarantine_names, not silently collide.
     #[test]
     fn truncated_overlong_names_still_stay_unique() {
         let qdir = temp_dir("overlong-name-unique");
@@ -616,7 +637,7 @@ mod tests {
 
         let dest_a = quarantine.take(&file_a, "yara", -1, "a").unwrap().unwrap();
         let dest_b = quarantine.take(&file_b, "yara", -1, "b").unwrap().unwrap();
-        assert_ne!(dest_a, dest_b, "distinct original paths must never collide on the same quarantine_name");
+        assert_ne!(dest_a, dest_b);
 
         fs::remove_dir_all(&qdir).ok();
         fs::remove_dir_all(&src_dir).ok();
@@ -634,13 +655,96 @@ mod tests {
 
         let dest = quarantine.take(&original, "yara", -1, "matched a rule").unwrap().unwrap();
         let listed = quarantine.list().unwrap();
-
-        // Something now occupies the original path again.
         fs::write(&original, b"a legitimate new file").unwrap();
 
         assert!(quarantine.restore(&listed[0].quarantine_name).is_err());
         assert!(dest.exists(), "quarantined copy should be untouched after a refused restore");
 
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&src_dir).ok();
+    }
+
+    /// Regression test for S1: a dangling symlink planted at the original
+    /// path must make the restore fail (`EEXIST`) - the old cross-device
+    /// `fs::copy` wrote straight through it as root.
+    #[test]
+    fn restore_refuses_a_dangling_symlink_at_the_destination() {
+        let qdir = temp_dir("dangling-dest");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let src_dir = temp_dir("dangling-dest-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let original = src_dir.join("payload.sh");
+        fs::write(&original, b"malicious").unwrap();
+        quarantine.take(&original, "yara", -1, "t").unwrap().unwrap();
+        let id = quarantine.list().unwrap()[0].quarantine_name.clone();
+
+        let victim = src_dir.join("victim_that_must_not_be_created");
+        std::os::unix::fs::symlink(&victim, &original).unwrap();
+
+        assert!(quarantine.restore(&id).is_err());
+        assert!(!victim.exists(), "nothing may be written through the planted symlink");
+        assert_eq!(quarantine.list().unwrap().len(), 1, "the entry must stay in quarantine");
+
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&src_dir).ok();
+    }
+
+    /// Regression test for S1: the original parent directory replaced by a
+    /// symlink pointing somewhere else must make the restore fail instead
+    /// of landing the file (with its original owner/mode) in that other
+    /// directory.
+    #[test]
+    fn restore_refuses_when_the_original_parent_became_a_symlink() {
+        let qdir = temp_dir("symlinked-parent");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let base = temp_dir("symlinked-parent-src");
+        let parent = base.join("autostart");
+        fs::create_dir_all(&parent).unwrap();
+        let original = parent.join("evil.desktop");
+        fs::write(&original, b"[Desktop Entry]").unwrap();
+        quarantine.take(&original, "persistence", -1, "t").unwrap().unwrap();
+        let id = quarantine.list().unwrap()[0].quarantine_name.clone();
+
+        let elsewhere = base.join("sensitive_system_dir");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &parent).unwrap();
+
+        assert!(quarantine.restore(&id).is_err());
+        assert!(!elsewhere.join("evil.desktop").exists(), "the restore must not be redirected through the symlink");
+
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&base).ok();
+    }
+
+    /// Regression test for S13: a FIFO at the path to quarantine must be
+    /// refused promptly, not block the calling module forever.
+    #[test]
+    fn take_refuses_a_fifo_without_blocking() {
+        let qdir = temp_dir("fifo");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let src_dir = temp_dir("fifo-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let fifo = src_dir.join("pipe");
+        nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
+        assert!(quarantine.take(&fifo, "yara", -1, "t").is_err());
+        fs::remove_dir_all(&qdir).ok();
+        fs::remove_dir_all(&src_dir).ok();
+    }
+
+    #[test]
+    fn restore_reapplies_original_owner() {
+        let qdir = temp_dir("owner");
+        let quarantine = Quarantine::new(&qdir).unwrap();
+        let src_dir = temp_dir("owner-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let original = src_dir.join("f");
+        fs::write(&original, b"x").unwrap();
+        quarantine.take(&original, "yara", -1, "t").unwrap().unwrap();
+        let id = quarantine.list().unwrap()[0].quarantine_name.clone();
+        quarantine.restore(&id).unwrap();
+        let m = fs::metadata(&original).unwrap();
+        assert_eq!((m.uid(), m.gid()), my_ids());
         fs::remove_dir_all(&qdir).ok();
         fs::remove_dir_all(&src_dir).ok();
     }

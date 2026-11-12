@@ -101,3 +101,44 @@ rule Base64_Piped_To_Shell
     condition:
         any of them
 }
+
+rule Linux_Infostealer_Credential_Harvester
+{
+    meta:
+        description = "Script or binary referencing several credential stores (browser logins/cookies, wallets, SSH keys, cloud tokens, messenger sessions) together with a common exfiltration channel - the typical shape of a commodity Linux infostealer"
+        author = "Warden"
+    strings:
+        $c1 = "logins.json"
+        $c2 = "key4.db"
+        $c3 = "Login Data"
+        $c4 = "Local State"
+        $c5 = "cookies.sqlite"
+        $c6 = "wallet.dat"
+        $c7 = ".electrum"
+        $c8 = "nkbihfbeogaeaoehlefnkodbefgpgknn"
+        $c9 = ".ssh/id_"
+        $c10 = ".aws/credentials"
+        $c11 = "Local Storage/leveldb"
+        $c12 = "TelegramDesktop/tdata"
+        $c13 = ".git-credentials"
+        $c14 = "exodus.wallet"
+        $c15 = ".kdbx"
+        $c16 = "keepassxc.ini"
+        $c17 = "Safe Storage"
+        $c18 = "os_crypt"
+        $c19 = "secretstorage"
+        $c20 = "secret-tool lookup"
+        $c21 = "filezilla/sitemanager.xml"
+        $c22 = "Bitwarden/data.json"
+        // Exfiltration endpoints are written as hex on purpose, so this rule
+        // file itself (and anything quoting it) never matches its own rule.
+        // The compiled-in copy is additionally XOR-encoded (build.rs).
+        $x1 = { 61 70 69 2E 74 65 6C 65 67 72 61 6D 2E 6F 72 67 2F 62 6F 74 }
+        $x2 = { 2F 61 70 69 2F 77 65 62 68 6F 6F 6B 73 2F }
+        $x3 = { 73 65 6E 64 44 6F 63 75 6D 65 6E 74 }
+        $x4 = { 67 6F 66 69 6C 65 2E 69 6F }
+        $x5 = { 74 72 61 6E 73 66 65 72 2E 73 68 }
+        $x6 = { 77 65 62 68 6F 6F 6B 2E 73 69 74 65 }
+    condition:
+        filesize < 20MB and 3 of ($c*) and any of ($x*)
+}

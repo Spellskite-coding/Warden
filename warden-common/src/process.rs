@@ -128,6 +128,125 @@ pub fn stop_then_kill(pid: i32) -> Result<()> {
     }
 }
 
+/// A process stopped with `SIGSTOP` through a pidfd, to be killed later
+/// through the SAME pidfd (immune to PID reuse in between). Used where the
+/// decision to act is taken on a latency-critical thread (a fanotify
+/// permission event: the kernel is holding the opener until we answer)
+/// while the slower part of the response - killing, quarantining - runs
+/// elsewhere: the process can't do anything further in the meantime.
+pub struct Frozen {
+    pub pid: i32,
+    pidfd: Option<OwnedFd>,
+}
+
+pub fn freeze(pid: i32) -> Frozen {
+    let pidfd = pidfd_open(pid).ok();
+    let stopped = match &pidfd {
+        Some(fd) => pidfd_send_signal(fd, Signal::SIGSTOP).is_ok(),
+        None => raw_kill(pid, Signal::SIGSTOP).is_ok(),
+    };
+    if !stopped {
+        warn!(pid, "could not SIGSTOP process (may have already exited)");
+    }
+    Frozen { pid, pidfd }
+}
+
+impl Frozen {
+    /// SIGKILLs the frozen process; `true` if the signal was delivered.
+    pub fn kill(self) -> bool {
+        let result = match &self.pidfd {
+            Some(fd) => pidfd_send_signal(fd, Signal::SIGKILL),
+            None => raw_kill(self.pid, Signal::SIGKILL),
+        };
+        match result {
+            Ok(()) => {
+                info!(pid = self.pid, "killed suspect process");
+                true
+            }
+            Err(e) => {
+                warn!(pid = self.pid, error = %e, "failed to SIGKILL frozen process (may have already exited)");
+                false
+            }
+        }
+    }
+
+    /// Resumes a frozen process that turned out not to need killing.
+    pub fn thaw(self) {
+        let _ = match &self.pidfd {
+            Some(fd) => pidfd_send_signal(fd, Signal::SIGCONT),
+            None => raw_kill(self.pid, Signal::SIGCONT),
+        };
+    }
+}
+
+/// `(ppid, pgid, sid, tty_nr)` of a process, from `/proc/<pid>/stat`
+/// (parsed after the last `)`: comm may contain spaces or parentheses).
+/// Still readable for a zombie that hasn't been reaped yet.
+pub fn stat_ids(pid: i32) -> Option<(i32, i32, i32, i64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((f.get(1)?.parse().ok()?, f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?, f.get(4)?.parse().ok()?))
+}
+
+/// Script interpreters - a process running one of these is "the script",
+/// whatever its own binary's location.
+pub const INTERPRETERS: &[&str] = &["python3", "python", "perl", "ruby", "node", "bash", "sh", "dash", "zsh", "php", "lua", "ksh", "fish"];
+
+pub fn is_interpreter(exe_name: &str) -> bool {
+    INTERPRETERS.contains(&exe_name) || exe_name.starts_with("python3.") || exe_name.starts_with("python2")
+}
+
+/// Root-owned locations an installed application runs from.
+pub const SYSTEM_EXE_PREFIXES: &[&str] = &["/usr/", "/opt/", "/snap/", "/var/lib/flatpak/", "/app/", "/nix/store/", "/bin/", "/sbin/", "/lib/", "/lib64/"];
+
+pub fn is_system_location(exe: &std::path::Path) -> bool {
+    let s = exe.as_os_str().to_string_lossy();
+    !s.ends_with(" (deleted)") && !s.contains("/memfd:") && SYSTEM_EXE_PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
+/// Locations an unprivileged user can drop an executable into.
+pub fn is_user_writable_location(path: &std::path::Path, home: &std::path::Path) -> bool {
+    path.starts_with(home) || ["/tmp", "/var/tmp", "/dev/shm", "/run/user"].iter().any(|d| path.starts_with(d))
+}
+
+const SHELLS: &[&str] = &["bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh"];
+
+/// Whether `pid` is the *program behind a job* that is safe to stop as part
+/// of a detection response: a script interpreter, or an executable that
+/// lives somewhere the user can write / no longer exists on disk / runs
+/// from memory - and only when it belongs to `owner_uid`, the protected
+/// user. Never init, never root, never ANOTHER user's process (a review of
+/// a live run found the group leader of a test job could be another
+/// account's shell: a process group can span a `sudo`/`setpriv` identity
+/// change), never an interactive shell attached to a terminal (the user's
+/// own terminal session), never an application installed in a system
+/// location.
+///
+/// Used for the "one short-lived process per file" pattern (a script
+/// looping `openssl enc`/`cat` over files): the processes that actually
+/// touched the files have already exited when the detection fires, and
+/// only stopping the script driving them actually ends the attack.
+pub fn is_killable_job_driver(pid: i32, home: &std::path::Path, owner_uid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() as i32 || owner_uid == 0 {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(format!("/proc/{pid}")) else { return false };
+    if std::os::unix::fs::MetadataExt::uid(&meta) != owner_uid {
+        return false;
+    }
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let name = exe.as_deref().and_then(|e| e.file_name()).and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    if let Some((_, _, sid, tty)) = stat_ids(pid) {
+        if sid == pid && tty != 0 && SHELLS.contains(&name.as_str()) {
+            return false;
+        }
+    }
+    match exe.as_deref() {
+        None => true,
+        Some(e) => is_interpreter(&name) || is_user_writable_location(e, home) || !is_system_location(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +278,39 @@ mod tests {
 
         let status = child.wait().expect("waiting on killed child should succeed");
         assert!(!status.success(), "a SIGKILLed child must not report success");
+    }
+
+    #[test]
+    fn freeze_then_kill_terminates_a_real_child() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let frozen = freeze(child.id() as i32);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        assert!(state.rsplit_once(')').unwrap().1.trim_start().starts_with('T'), "process must be stopped after freeze()");
+        assert!(frozen.kill());
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn job_driver_rules() {
+        let me = nix::unistd::getuid().as_raw();
+        assert!(!is_killable_job_driver(1, std::path::Path::new("/home/x"), me), "never init");
+        assert!(!is_killable_job_driver(std::process::id() as i32, std::path::Path::new("/home/x"), me), "never ourselves");
+        // A real child of ours, a shell interpreter: killable for its own
+        // uid, never on behalf of a different protected user.
+        let mut child = std::process::Command::new("sh").arg("-c").arg("sleep 5").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pid = child.id() as i32;
+        if me != 0 {
+            assert!(is_killable_job_driver(pid, std::path::Path::new("/home/x"), me));
+        }
+        assert!(!is_killable_job_driver(pid, std::path::Path::new("/home/x"), me.wrapping_add(4242)), "never another user's process");
+        child.kill().ok();
+        child.wait().ok();
+        assert!(is_interpreter("python3.13") && is_interpreter("bash") && !is_interpreter("firefox"));
+        assert!(is_system_location(std::path::Path::new("/usr/bin/openssl")));
+        assert!(!is_system_location(std::path::Path::new("/home/u/x")));
+        assert!(stat_ids(std::process::id() as i32).is_some());
     }
 
     #[test]
